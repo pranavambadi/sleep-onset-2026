@@ -28,9 +28,11 @@ from pathlib import Path
 import joblib
 import numpy as np
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+# Run from the repo root. The model's single source of truth is the solver
+# benchopt uses: tracks/sleep_onset/solvers/physio_gbm.py
+sys.path.insert(0, os.path.join(os.getcwd(), "tracks", "sleep_onset", "solvers"))
 sys.path.insert(1, os.getcwd())  # competition repo root: benchmark_utils
-from submission import (BIN_EDGES, BIN_WEIGHTS, MUSE_CHANNELS,  # noqa: E402
+from physio_gbm import (BIN_EDGES, BIN_WEIGHTS, MUSE_CHANNELS,  # noqa: E402
                         SleepOnsetModel, Solver, build_training_table,
                         make_estimator, metric_weights)
 

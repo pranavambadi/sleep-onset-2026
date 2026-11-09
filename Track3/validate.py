@@ -30,9 +30,11 @@ import sys
 import numpy as np
 from sklearn.model_selection import GroupKFold
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+# Run from the repo root. The model's single source of truth is the solver
+# benchopt uses: tracks/sleep_onset/solvers/physio_gbm.py
+sys.path.insert(0, os.path.join(os.getcwd(), "tracks", "sleep_onset", "solvers"))
 sys.path.insert(1, os.getcwd())  # competition repo root: benchmark_utils
-from submission import (BIN_EDGES, BIN_WEIGHTS, CAP_S,  # noqa: E402
+from physio_gbm import (BIN_EDGES, BIN_WEIGHTS, CAP_S,  # noqa: E402
                         context_names, feature_names, make_estimator,
                         metric_weights)
 
