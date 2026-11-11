@@ -73,6 +73,10 @@ EPS = 1e-12
 # Context tracker settings
 EMA_TAUS_S = (30.0, 120.0, 600.0)   # running-average time constants
 BASELINE_S = 180.0                  # "first 3 minutes" reference period
+# False = train on elapsed time + current-window features only ("now+elapsed").
+# True = also the EMA / vs-baseline / trend context columns ("full"). Local CV
+# (Nov 11): now+elapsed 50.9 vs full 52.7 FINAL; full was 4 s worse on unseen.
+USE_CONTEXT = False
 
 PER_CHANNEL_NAMES = (
     [f"logpow_{b}" for b in BANDS]
@@ -398,6 +402,9 @@ class SleepOnsetModel:
         rows = np.stack([self.tracker.update(f) for f in F])  # in order
         if self.estimator is None:
             return np.full(len(rows), FALLBACK_S)
+        # The estimator was fit on the first n_features_in_ columns (the
+        # context columns come last), so this works for either USE_CONTEXT.
+        rows = rows[:, :self.estimator.n_features_in_]
         return np.clip(self.estimator.predict(rows), 0.0, CAP_S)
 
 
@@ -423,8 +430,11 @@ class Solver(CompetSolver):
         np.savez_compressed(cache, **table)
         print(f"[fit] feature table cached at {os.path.abspath(cache)}")
 
+        X = table["X"]
+        if not USE_CONTEXT:   # elapsed + current-window features only
+            X = X[:, :2 + len(feature_names(model.ch_names))]
         est = make_estimator()
-        est.fit(table["X"], table["y"],
+        est.fit(X, table["y"],
                 sample_weight=metric_weights(table["y"], table["recording"]))
         model.estimator = est
 
