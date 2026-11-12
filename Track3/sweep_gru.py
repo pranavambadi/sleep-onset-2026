@@ -26,6 +26,9 @@ Config keys (defaults = the Lullaby solver):
   ep=20 epochs | lr=0.002 | inp=now (or ctx: + EMA/baseline/trend columns)
   tgt=lin (sigmoid x 600, weighted L1) | log (weighted L1 on log1p seconds)
       | ord (120 ordinal thresholds every 5 s, weighted BCE, median readout)
+  cols="" extra column groups, "+"-separated name prefixes, for tables that
+      carry a `names` array (build_event_table.py), e.g. cols=fm_sp+fm_kc+sem
+      or cols=all for every extra column
   frac=1.0 fraction of TRAINING sleepers kept (learning curve: how much
       would more labelled nights help?)
 """
@@ -45,7 +48,7 @@ from physio_gbm import (BIN_EDGES, CAP_S, feature_names,  # noqa: E402
                         metric_weights)
 
 DEFAULTS = dict(h=64, L=1, do=0.2, wd=1e-2, ep=20, lr=2e-3, inp="now",
-                tgt="lin", frac=1.0)
+                tgt="lin", frac=1.0, cols="")
 ORD_STEP = 5.0
 ORD_THR = np.arange(ORD_STEP / 2, CAP_S, ORD_STEP, dtype=np.float32)  # 120
 LOG_CAP = float(np.log1p(CAP_S))
@@ -57,6 +60,10 @@ GRIDS = {
     "inputs": "inp=ctx;inp=ctx,do=0.4;inp=ctx,h=128,do=0.4",
     "target": "tgt=log;tgt=ord;tgt=ord,h=128",
     "data": "frac=0.25;frac=0.5;frac=0.75",
+    # needs --table tracks/sleep_onset/data/event_table.npz
+    "events": ("cols=;cols=all;cols=fm_logpow+fm_relpow+fm_theta+fm_slow;"
+               "cols=fm_sp+fm_th+fm_kc;cols=fm_ap+fm_al+post_ap+post_al;"
+               "cols=sem+blink"),
 }
 
 
@@ -76,14 +83,21 @@ def config_name(cfg):
 # ---------------------------------------------------------------------------
 # Inputs and model
 # ---------------------------------------------------------------------------
-def make_inputs(X, tr, kind):
+def make_inputs(X, tr, kind, cols="", names=None):
     """Network inputs; the scaler sees training rows only."""
     n_feat = len(feature_names())
-    hi = 2 + n_feat if kind == "now" else X.shape[1]
-    std = Standardizer().fit(X[tr, 2:hi])
+    if names is None:                    # feature_table.npz (GBM cache)
+        use = np.arange(2, 2 + n_feat if kind == "now" else X.shape[1])
+    else:                                # event table: now + chosen groups
+        pre = tuple(p for p in cols.split("+") if p)
+        use = [j for j in range(2, len(names))
+               if j < 2 + n_feat or cols == "all"
+               or (pre and str(names[j]).startswith(pre))]
+    F = X[:, use]
+    std = Standardizer().fit(F[tr])
     elapsed = X[:, 0:1]
     t = np.concatenate([np.log1p(elapsed / 60.0) / 3.0, elapsed / 1500.0], 1)
-    return np.concatenate([std.transform(X[:, 2:hi]), t.astype(np.float32)], 1)
+    return np.concatenate([std.transform(F), t.astype(np.float32)], 1)
 
 
 class Net(nn.Module):
@@ -159,18 +173,25 @@ def train_predict(inp, y, w, tr_seqs, te_seqs, cfg, seed):
 _TABLE = {}
 
 
-def _load(path):
-    if path not in _TABLE:
+def _load(path, rows="all"):
+    """rows="train" keeps the harness training split of an event table (the
+    412 nights of feature_table.npz); "all" keeps every public night."""
+    if (path, rows) not in _TABLE:
         t = np.load(path)
-        _TABLE[path] = tuple(t[k] for k in
-                             ("X", "y", "recording", "subject", "onset"))
-    return _TABLE[path]
+        keep = slice(None)
+        if rows == "train" and "split" in t.files:
+            keep = t["split"] == 0
+        names = t["names"] if "names" in t.files else None
+        _TABLE[path, rows] = tuple(
+            t[k][keep] for k in ("X", "y", "recording", "subject", "onset")
+        ) + (names,)
+    return _TABLE[path, rows]
 
 
 def job(args):
-    table, cfg, split, n_seeds = args
+    table, cfg, split, n_seeds, rows = args
     torch.set_num_threads(1)
-    X, y, rec, sub, onset = _load(table)
+    X, y, rec, sub, onset, names = _load(table, rows)
     if split == "seen":
         tr, te = seen_split(sub, rec)
     else:
@@ -180,7 +201,7 @@ def job(args):
         keep = np.random.default_rng(0).permutation(subs)[
             :int(round(cfg["frac"] * len(subs)))]
         tr = tr[np.isin(sub[tr], keep)]
-    inp = make_inputs(X, tr, cfg["inp"])
+    inp = make_inputs(X, tr, cfg["inp"], cfg["cols"], names)
     w = np.zeros(len(y), np.float32)
     w[tr] = metric_weights(y[tr], rec[tr])
     y32 = y.astype(np.float32)
@@ -218,6 +239,9 @@ def main():
     ap.add_argument("--grid", default=None, choices=sorted(GRIDS))
     ap.add_argument("--configs", default=None,
                     help='";"-separated configs, e.g. "h=128,ep=15;tgt=log"')
+    ap.add_argument("--rows", default="all", choices=["all", "train"],
+                    help="event tables only: all 540 public nights, or the "
+                         "412 of the harness training split")
     ap.add_argument("--seeds", type=int, default=3)
     ap.add_argument("--workers", type=int, default=max(1, os.cpu_count() - 1))
     ap.add_argument("--out", default="tracks/sleep_onset/outputs/sweeps")
@@ -225,7 +249,7 @@ def main():
     spec = args.configs if args.configs is not None else GRIDS[args.grid or "epochs"]
     cfgs = [parse_config(s) for s in spec.split(";")]
 
-    X, y, rec, sub, onset = _load(args.table)
+    X, y, rec, sub, onset, _ = _load(args.table, args.rows)
     seen_te = seen_split(sub, rec)[1]
     print(f"{len(y)} windows | {len(np.unique(rec))} recordings | "
           f"{len(np.unique(sub))} sleepers | {args.seeds} seeds | "
@@ -234,11 +258,12 @@ def main():
     t0 = time.time()
 
     splits = list(range(5)) + ["seen"]
-    jobs = [(args.table, c, s, args.seeds) for c in cfgs for s in splits]
+    jobs = [(args.table, c, s, args.seeds, args.rows)
+            for c in cfgs for s in splits]
     with ProcessPoolExecutor(args.workers) as ex:
         results = list(ex.map(job, jobs))
 
-    hdr = (f"{'config':<22}{'unseen':>8}{'seen':>8}{'FINAL':>8}"
+    hdr = (f"{'config':<42}{'unseen':>8}{'seen':>8}{'FINAL':>8}"
            f"{'1-seed FINAL':>16}   bin MAE unseen | seen "
            "([0,40) [40,90) [90,300) [300,600])")
     print("\n" + hdr)
@@ -255,11 +280,13 @@ def main():
         bu = bin_mae(y, np.clip(un.mean(0), 0, CAP_S), rec)
         bs = bin_mae(y[seen_te], np.clip(sn.mean(0), 0, CAP_S), rec[seen_te])
         name = config_name(cfg)
-        print(f"{name:<22}{u:>8.1f}{s:>8.1f}{f:>8.1f}"
+        print(f"{name[:40]:<42}{u:>8.1f}{s:>8.1f}{f:>8.1f}"
               f"{np.mean(singles):>10.1f} +/-{np.std(singles):>3.1f}   "
               + " ".join(f"{v:5.1f}" for v in bu) + " | "
               + " ".join(f"{v:5.1f}" for v in bs))
-        np.savez_compressed(os.path.join(args.out, f"{name}.npz"),
+        tag = "" if args.rows == "all" and "event" not in args.table else \
+            f"__{args.rows}"
+        np.savez_compressed(os.path.join(args.out, f"{name}{tag}.npz"),
                             unseen=un, seen=sn, seen_te=seen_te)
     print(f"\n({time.time() - t0:.0f} s) W-bMAE seconds, lower is better. "
           "FINAL uses the seed-averaged prediction; '1-seed' is the mean "
