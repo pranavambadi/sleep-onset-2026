@@ -203,17 +203,36 @@ def _load(path, rows="all"):
         _TABLE[path, rows] = tuple(
             t[k][keep] for k in ("X", "y", "recording", "subject", "onset")
         ) + (names, post)
+        _PHASE[path] = t["phase"] if "phase" in t.files else None
     return _TABLE[path, rows]
+
+
+_PHASE = {}
+
+
+def _splits(path, sub, rec, split):
+    """Train / test rows. With a phase table (build_phase_tables.py) the
+    split is made on the original nights, the test rows are original
+    windows only, and the shifted copies (recording + 1000 * offset) of
+    the TRAINING nights are added to training."""
+    ph = _PHASE.get(path)
+    base = np.arange(len(sub)) if ph is None else np.flatnonzero(ph == 0)
+    if split == "seen":
+        tr, te = seen_split(sub[base], rec[base])
+    else:
+        tr, te = unseen_splits(sub[base], 5)[split]
+    tr, te = base[tr], base[te]
+    if ph is not None:
+        tr = np.flatnonzero(np.isin(rec % 1000, np.unique(rec[tr])))
+        assert not np.isin(rec[tr] % 1000, np.unique(rec[te])).any()
+    return tr, te
 
 
 def job(args):
     table, cfg, split, n_seeds, rows = args
     torch.set_num_threads(1)
     X, y, rec, sub, onset, names, post = _load(table, rows)
-    if split == "seen":
-        tr, te = seen_split(sub, rec)
-    else:
-        tr, te = unseen_splits(sub, 5)[split]
+    tr, te = _splits(table, sub, rec, split)
     if post is not None:                 # full table: never TEST on post rows
         te = te[~post[te]]
         if cfg["aux"] <= 0:
@@ -276,10 +295,12 @@ def main():
     cfgs = [parse_config(s) for s in spec.split(";")]
 
     X, y, rec, sub, onset, _, post = _load(args.table, args.rows)
-    seen_te = seen_split(sub, rec)[1]
+    seen_te = _splits(args.table, sub, rec, "seen")[1]
     if post is not None:
         seen_te = seen_te[~post[seen_te]]
     pre = np.ones(len(y), bool) if post is None else ~post
+    if _PHASE.get(args.table) is not None:       # score original nights only
+        pre &= _PHASE[args.table] == 0
     print(f"{len(y)} windows | {len(np.unique(rec))} recordings | "
           f"{len(np.unique(sub))} sleepers | {args.seeds} seeds | "
           f"{len(cfgs)} configs")
@@ -319,6 +340,8 @@ def main():
             f"__{args.rows}"
         if post is not None:
             tag = "__full"
+        if _PHASE.get(args.table) is not None:
+            tag = "__phase"
         np.savez_compressed(os.path.join(args.out, f"{name}{tag}.npz"),
                             unseen=un[:, pre], seen=sn, seen_te=pos[seen_te])
     print(f"\n({time.time() - t0:.0f} s) W-bMAE seconds, lower is better. "

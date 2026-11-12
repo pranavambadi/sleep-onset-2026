@@ -29,7 +29,10 @@ from torch import nn
 from validate import seen_split, unseen_splits  # noqa: E402 (sets sys.path)
 from validate_gru import Standardizer, sequences  # noqa: E402
 from sweep_gru import bin_mae, score  # noqa: E402
-from physio_gbm import CAP_S, metric_weights  # noqa: E402
+from physio_gbm import (BIN_EDGES, BIN_WEIGHTS, CAP_S,  # noqa: E402
+                        metric_weights)
+
+BIN_EDGES_A, BIN_WEIGHTS_A = np.asarray(BIN_EDGES), np.asarray(BIN_WEIGHTS)
 
 RAW = "tracks/sleep_onset/data/full_raw.npz"       # build_full_table.py --raw
 TABLE = "tracks/sleep_onset/data/full_table.npz"
@@ -77,8 +80,50 @@ class CnnGru(nn.Module):
         return (p, self.aux(out).squeeze(-1)) if with_aux else p
 
 
-def batch(seqs, raw, extra, y, w, device, flip=False, post=None):
+def phase_shift(s, raw, extra, y, w, post, o):
+    """Re-cut one recording `o` seconds later (training augmentation).
+
+    The windows of a recording are contiguous, so shifting the cut points
+    gives new 5-s windows of the same signal. Targets, elapsed-time inputs,
+    post-onset flags and metric weights are recomputed for the shifted
+    window ends. Uses the onset label only as the training target does.
+    """
+    n, C = len(s), raw.shape[1]
+    cont = raw[s].transpose(1, 0, 2).reshape(C, -1)
+    r = cont[:, o * 128:o * 128 + (n - 1) * 640].reshape(C, n - 1, 640)
+    end = 5.0 * np.arange(1, n) + o
+    pre0 = np.flatnonzero((post[s] == 0) & (y[s] < CAP_S))
+    T = float(np.median(y[s][pre0] + 5.0 * (pre0 + 1)))     # onset, seconds
+    yy = np.clip(T - end, 0, CAP_S).astype(np.float32)
+    pp = end > T + 1e-6
+    ww = np.zeros(n - 1, np.float32)
+    b = np.digitize(yy, BIN_EDGES_A[1:-1])
+    cnt = np.bincount(b[~pp], minlength=4)
+    ww[~pp] = (w[s].sum() * BIN_WEIGHTS_A[b[~pp]]
+               / (cnt[b[~pp]] * BIN_WEIGHTS_A[cnt > 0].sum()))
+    e = np.stack([np.log1p(end / 60.0) / 3.0, end / 1500.0], 1)
+    return r.transpose(1, 0, 2), e, yy, ww, pp.astype(np.float32)
+
+
+def batch(seqs, raw, extra, y, w, device, flip=False, post=None, phase=False):
     """Padded tensors: raw, extra, target, weight, asleep label, real mask."""
+    if phase:                            # training only, --mode cnn
+        parts = []
+        for s in seqs:
+            o = np.random.randint(5)
+            parts.append(phase_shift(s, raw, extra, y, w, post, o) if o else
+                         (raw[s], extra[s], y[s], w[s], post[s]))
+        T = max(len(q[2]) for q in parts)
+        R = np.zeros((len(seqs), T) + raw.shape[1:], np.float32)
+        E = np.zeros((len(seqs), T, extra.shape[1]), np.float32)
+        Y, W, A, M = (np.zeros((len(seqs), T), np.float32) for _ in range(4))
+        for i, (r, e, yy, ww, pp) in enumerate(parts):
+            if flip and np.random.rand() < 0.5:
+                r = r[:, ::-1]
+            k = len(yy)
+            R[i, :k], E[i, :k], Y[i, :k], W[i, :k] = r, e, yy, ww
+            A[i, :k], M[i, :k] = pp, 1.0
+        return [torch.from_numpy(a).to(device) for a in (R, E, Y, W, A, M)]
     T = max(len(s) for s in seqs)
     R = np.zeros((len(seqs), T) + raw.shape[1:], np.float32)
     E = np.zeros((len(seqs), T, extra.shape[1]), np.float32)
@@ -129,7 +174,7 @@ def run_split(raw, extra, y, rec, onset, post, tr, te, args, seed, device):
         for b in range(0, len(order), args.batch):
             chunk = [tr_seqs[i] for i in order[b:b + args.batch]]
             R, E, Y, W, A, M = batch(chunk, raw, extra, y, w, device,
-                                     flip=True, post=post)
+                                     flip=True, post=post, phase=args.phase)
             p, a = model(R, E, with_aux=True)
             loss = (W * (p - Y).abs()).sum() / W.sum()
             if args.aux > 0:
@@ -180,6 +225,12 @@ def main():
                          "for the PSG-pretrained encoder)")
     ap.add_argument("--device", default="mps" if torch.backends.mps.is_available()
                     else "cuda" if torch.cuda.is_available() else "cpu")
+    ap.add_argument("--seed-start", type=int, default=0,
+                    help="first seed (to add seeds to an earlier run)")
+    ap.add_argument("--phase", action="store_true",
+                    help="training augmentation: re-cut each night at a "
+                         "random 0-4 s offset every time it is drawn "
+                         "(--mode cnn, no --psg)")
     ap.add_argument("--tag", default=None)
     ap.add_argument("--out", default="tracks/sleep_onset/outputs/sweeps")
     args = ap.parse_args()
@@ -194,7 +245,7 @@ def main():
     n_muse = len(y)
     extra_tr = np.zeros(0, int)
     if args.psg:                         # appended rows, used for training only
-        assert args.deriv and args.mode == "cnn"
+        assert args.deriv and args.mode == "cnn" and not args.phase
         e = np.load(args.psg)
         raw = np.concatenate([raw, e["X"].astype(np.float32)])
         y, rec, onset, post = (np.concatenate([a, e[k]]) for a, k in (
@@ -204,6 +255,7 @@ def main():
         X[n_muse:, 0] = e["onset"] + 5.0
         extra_tr = np.arange(n_muse, len(y))
         print(f"+ {len(np.unique(e['recording']))} PSG streams for training")
+    assert not args.phase or args.mode == "cnn"
     y = y.astype(np.float32)
     elapsed = X[:, 0:1]
     tfeat = np.concatenate([np.log1p(elapsed / 60.0) / 3.0, elapsed / 1500.0],
@@ -235,7 +287,7 @@ def main():
         extra = extra_for(tr)
         for seed in range(args.seeds):
             p = run_split(raw, extra, y, rec, onset, post, tr, te, args,
-                          seed, args.device)
+                          args.seed_start + seed, args.device)
             if k < 5:
                 un[seed, te[pre[te]]] = p
             else:
@@ -248,7 +300,9 @@ def main():
     bu = bin_mae(y, np.clip(un.mean(0), 0, CAP_S), rec)
     bs = bin_mae(y[seen_te], np.clip(sn.mean(0), 0, CAP_S), rec[seen_te])
     tag = args.tag or f"cnn_{args.mode}_ep{args.epochs}_aux{args.aux:g}" + (
-        "_deriv" if args.deriv else "") + ("_init" if args.init else "") + ("_psg" if args.psg else "") + ("_frozen" if args.freeze else "")
+        "_deriv" if args.deriv else "") + ("_init" if args.init else "") + ("_psg" if args.psg else "") + ("_frozen" if args.freeze else "") + (
+        "_phase" if args.phase else "") + (
+        f"_s{args.seed_start}" if args.seed_start else "")
     print(f"\n{'model':<34}{'unseen':>8}{'seen':>8}{'FINAL':>8}{'1-seed':>14}"
           "   bin MAE unseen | seen")
     print(f"{tag:<34}{u:>8.1f}{s:>8.1f}{f:>8.1f}"
