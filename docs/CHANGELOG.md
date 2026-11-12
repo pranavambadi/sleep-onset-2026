@@ -1,0 +1,79 @@
+# Track 3 changelog
+
+A record of changes to the Sleep Onset submission, its code, setup and plan.
+**Newest first.** Add a row for every change that touches code, data handling,
+validation results, setup or plan, on the day it happens. Scores go in the
+Scores table too.
+
+Started in a claude.ai doc on Nov 11; this file has been the source of truth
+since Nov 11 (the claude.ai copy is a snapshot).
+
+## Change log
+
+| Date | Area | Change |
+| --- | --- | --- |
+| Nov 11 | Plan | Literature review for workstreams 2 and 3 (sleep-onset EEG, staging models, survival heads, PSG-to-headband transfer). Ranking: (1) event features on fronto-mastoid derivations (spindle/K-complex, slow eye movements, alpha peak, aperiodic slope), (2) raw-signal CNN encoder + GRU, (3) pretrain that encoder on staged open PSG and fine-tune on Muse, (4) train the final model on all 540 public nights. Not recommended: swapping the GRU for a TCN/transformer/Mamba, frozen REVE, context columns. Nothing built yet; awaiting go-ahead |
+| Nov 11 | Validation | Diagnostics on the default GRU's out-of-fold predictions: error is mostly far from onset (unseen contributions 9.0 / 10.7 / 14.6 / 10.8 s from the four bins); predictions for windows truly 150-300 s out span 41-322 s (p10-p90); nights with onset < 300 s score 63.1. A simulated per-night onset error of SD 30 s scores 21.6, SD 60 s scores 37.7, so ~30 s means knowing onset to about +/-45 s. Onset-aligned feature profiles: band-power features drift slowly and are nearly flat over the last 2 min before N2 |
+| Nov 11 | Data | The cached `feature_table.npz` holds 412 recordings / 170 sleepers, not 500: the harness holds out 20% of non-test sleepers for validation, and the 40 public test nights are also excluded. Learning curve (`--grid data`): 25% of training sleepers 52.2, 50% 48.6, 75% 44.5, 100% 43.2 FINAL, still falling, so more labelled nights should help |
+| Nov 11 | Validation | Workstream 1 sweeps (`Track3/sweep_gru.py`, 3 seeds, 5 unseen folds + seen split): no GRU variant moves FINAL by more than ~0.7 s (single-seed sd ~0.4). Epochs 20-30, hidden 128 and 2 layers all land at 42.5-43.2; context columns as inputs hurt (48.3); log1p target helps the [0,40) bin (14.6 vs 16.9 s) but loses overall (44.9); ordinal target ties (44.1; 42.8 with hidden 128). Lullaby defaults kept |
+| Nov 11 | Code | Wrote `Track3/sweep_gru.py`: GRU config sweeps (hidden, layers, dropout, weight decay, epochs, context inputs, log/ordinal targets, training-set fraction), each epoch budget with its own cosine schedule, 3-seed ensemble plus single-seed mean +/- sd, per-bin MAE, out-of-fold predictions saved under `tracks/sleep_onset/outputs/sweeps/` (git-ignored) |
+| Nov 11 | Repo | Moved `RESEARCH_PLAN.md` and `CHANGELOG.md` from the repo root into `docs/`, where CLAUDE.md says they live |
+| Nov 11 | Plan | Decided not to submit Lullaby yet: leaderboard top is ~30 s. Wrote `docs/RESEARCH_PLAN.md` (model review, sleep-EEG features, shared derivation, raw-signal models) for the next phase in Claude Code |
+| Nov 11 | Code | Built the GRU solver `tracks/sleep_onset/solvers/physio_gru.py`, name "Lullaby" (neutral for the leaderboard). Self-contained copy of the feature code + 1-layer GRU, 20 epochs, 3-seed ensemble; `weights.pt` holds plain tensors, so no scikit-learn pickle risk. `SLEEP_REUSE_TABLE=feature_table.npz` skips feature extraction. Passed training and inference-only replay on Simulated; streaming equals whole-sequence output; 2 ms per window |
+| Nov 11 | Validation | `validate_gru.py` on the Muse table (5 folds): GRU at 20 epochs 42.3 FINAL vs GBM 50.4, better on both unseen (45.5 vs 51.5) and seen (39.1 vs 49.3). 40 and 80 epochs overfit unseen sleepers; the GBM+GRU blend did not beat the GRU alone |
+| Nov 11 | Code | Wrote `Track3/validate_gru.py`: a 1-layer GRU (hidden 64) over the 40 current-window features + elapsed time, trained with metric-weighted L1, scored on the same seen/unseen splits as the GBM, plus a 50/50 GBM+GRU blend |
+| Nov 11 | Submission | Uploaded sealed-1 (Physio-GBM, now+elapsed): 50.64 s sealed score (W-bMAE macro), within 0.3 s of local CV. Evaluation took 869 s of the 60-min limit. 1 of 5 sealed slots used |
+| Nov 11 | Code | Added `USE_CONTEXT = False` to `physio_gbm.py`: the regressor trains on elapsed time + current-window features only (now+elapsed). `predict` slices rows to `estimator.n_features_in_` |
+| Nov 11 | Validation | Reran `validate.py --quick` on the Mac: now+elapsed best (50.9 FINAL), full 52.7; matches Nov 9 within ~1 s |
+| Nov 11 | Setup | Built the Mac env `eegcompsleep`: conda-forge channel, conda for Python + pip only, every package pip-installed (including `exca==0.5.29`) before `benchopt install`. Fixed: scikit-learn `_cyutility` mix and `OMP: Error #15` (conda installing scikit-learn over pip's, because the Muse dataset file lists `"scikit-learn"` without `pip::`), and `neuro.infra.permissions` (exca 0.6.0) |
+| Nov 11 | Setup | Ran `benchopt prepare` on the Mac: NeuralBench config at `~/.neuralbench/config.json` (full paths, no `~`); 1.08 GB downloaded to `tracks/sleep_onset/data/neural_compet/` |
+| Nov 10 | Competition | Track 3 sealed submissions opened: 5 total, max 1 per day, deadline Nov 21, 3:59 pm Phoenix |
+| Nov 10 | Plan | Listed next models: GRU/TCN on cached features, EEGNet-style CNN + GRU, frozen foundation-model embeddings under a GRU, target reframes (log time, ordinal bins, hazard), seed averaging |
+| Nov 9 | Validation | First full cross-validation on the real Muse data: now+elapsed best (50.4 FINAL); full worse on unseen sleepers (54.0 vs 51.5) |
+| Nov 9 | Repo | Made `physio_gbm.py` the single source of the GBM; `Track3/validate.py` and `smoke_test.py` import from it. Wrote `CLAUDE.md` |
+| Nov 6 | Repo | Private GitHub repo as `origin`, organizers' repo as `upstream`; upstream GitHub Actions disabled in settings |
+| Nov 6 | Data | Label checks: 463/540 onsets on the 30-s grid; 77 off-grid, all >= 914 s; every recording ends 300 s after onset, so recording length must never be used |
+| Nov 6 | Setup | First `benchopt prepare` (W&B host blank) |
+| Nov 3 | Code | Built the starter: Physio-GBM (spectral features, `ContextTracker`, metric-matched `HistGradientBoostingRegressor`), `validate.py`, `smoke_test.py` |
+| Oct 30 | Plan | Reviewed the competition, task, metric and model families |
+
+## Scores
+
+W-bMAE in seconds, lower is better. FINAL = mean of unseen and seen (the
+sealed ranking uses the same macro average). Local CV has tracked the sealed
+score within 0.3 s (sealed-1). Published warm-up baselines: constant 60.7,
+EEGNet 60.6, REVE 72.9. Leaderboard top on Nov 11: ~30 s.
+
+Per-bin MAE of the default GRU (3 seeds), bins [0,40) / [40,90) / [90,300) /
+[300,600] s: unseen 16.9 / 40.3 / 92.1 / 225.1, seen 13.3 / 34.8 / 90.3 / 218.2.
+The `sweep_gru.py` rows use a 20-epoch cosine schedule, so they differ slightly
+from the earlier `gru@20` row (epoch 20 of an 80-epoch schedule).
+
+| Date | Model | Run | Unseen (s) | Seen (s) | FINAL (s) |
+| --- | --- | --- | --- | --- | --- |
+| Nov 11 | GRU default (h64, L1, do0.2, 20 ep) | `python Track3/sweep_gru.py --grid epochs`, 3 seeds | 45.1 | 41.3 | 43.2 |
+| Nov 11 | GRU ep=10 / 15 / 25 / 30 | same command | 46.6 / 45.4 / 45.3 / 45.5 | 44.6 / 42.9 / 40.3 / 39.7 | 45.6 / 44.2 / 42.8 / 42.6 |
+| Nov 11 | GRU h=32 / h=128 / L=2 | `python Track3/sweep_gru.py --grid arch`, 3 seeds | 45.7 / 45.2 / 44.2 | 43.3 / 39.8 / 41.0 | 44.5 / 42.5 / 42.6 |
+| Nov 11 | GRU do=0.1 / 0.3 / 0.4 | same command | 44.9 / 45.5 / 46.0 | 40.8 / 42.0 / 42.8 | 42.8 / 43.8 / 44.4 |
+| Nov 11 | GRU wd=0 / wd=0.1 | same command | 45.1 / 45.1 | 41.3 / 41.4 | 43.2 / 43.3 |
+| Nov 11 | GRU h=128,do=0.4 / h=32,do=0.1 | same command | 45.4 / 45.3 | 40.5 / 43.0 | 43.0 / 44.2 |
+| Nov 11 | GRU + context columns (inp=ctx; +do0.4; +h128,do0.4) | `python Track3/sweep_gru.py --grid inputs`, 3 seeds | 50.5 / 51.8 / 52.8 | 46.1 / 48.0 / 49.5 | 48.3 / 49.9 / 51.2 |
+| Nov 11 | GRU target log1p / ordinal / ordinal h=128 | `python Track3/sweep_gru.py --grid target`, 3 seeds | 45.6 / 45.3 / 44.7 | 44.1 / 43.0 / 40.8 | 44.9 / 44.1 / 42.8 |
+| Nov 11 | GRU default on 25% / 50% / 75% of training sleepers | `python Track3/sweep_gru.py --grid data`, 3 seeds | 52.2 / 48.1 / 45.7 | 52.3 / 49.1 / 43.3 | 52.2 / 48.6 / 44.5 |
+| Nov 11 | gru@20 | GRU CV, 5 folds, 1 seed | 45.5 | 39.1 | 42.3 |
+| Nov 11 | blend@20 (GBM+GRU) | GRU CV, 5 folds, 1 seed | 45.6 | 41.8 | 43.7 |
+| Nov 11 | gru@40 | GRU CV, 5 folds, 1 seed | 48.9 | 40.3 | 44.6 |
+| Nov 11 | gru@80 | GRU CV, 5 folds, 1 seed | 53.1 | 41.7 | 47.4 |
+| Nov 11 | now+elapsed (Physio-GBM) | Sealed-1, Codabench | | | 50.64 |
+| Nov 11 | now+elapsed | Local CV, `--quick`, Mac | 52.5 | 49.4 | 50.9 |
+| Nov 11 | full | Local CV, `--quick`, Mac | 56.6 | 48.7 | 52.7 |
+| Nov 9 | constant | Local CV, 5 folds | 62.0 | 62.4 | 62.2 |
+| Nov 9 | elapsed_only | Local CV, 5 folds | 56.5 | 55.7 | 56.1 |
+| Nov 9 | now_only | Local CV, 5 folds | 52.3 | 50.7 | 51.5 |
+| Nov 9 | now+elapsed | Local CV, 5 folds | 51.5 | 49.3 | 50.4 |
+| Nov 9 | full | Local CV, 5 folds | 54.0 | 50.1 | 52.1 |
+
+Sealed leaderboard columns: W-bMAE macro (ranked: mean of seen and unseen
+groups), W-bMAE (mean over all recordings), bMAE (bins weighted equally), MAE
+(all windows pooled), Duration (s). Sealed-1: 50.64, 49.93, 127.63, 253.33,
+869.13.

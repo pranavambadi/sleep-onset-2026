@@ -1,0 +1,270 @@
+"""Workstream 1: GRU variants on the cached feature table, with per-bin errors.
+
+Run from the repo root:
+
+    python Track3/sweep_gru.py --grid epochs          # 10/15/20/25/30, 3 seeds
+    python Track3/sweep_gru.py --grid arch            # hidden, layers, dropout, wd
+    python Track3/sweep_gru.py --grid inputs          # + context columns
+    python Track3/sweep_gru.py --grid target          # log1p / ordinal targets
+    python Track3/sweep_gru.py --configs "h=128,ep=15;h=32,ep=15"
+
+Differences from validate_gru.py:
+- every epoch budget is its OWN run with its own cosine schedule (in
+  validate_gru.py "gru@20" is epoch 20 of the longest schedule, which is not
+  what physio_gru.py trains);
+- reports the 3-seed ensemble AND the mean +/- sd of single seeds, so we know
+  how big a difference has to be before it means anything;
+- reports the mean absolute error inside each true-target bin.
+
+Same splits as validate.py (5 unseen folds grouped by sleeper + the seen
+split). Scalers are fit on the training rows of each split only. Out-of-fold
+predictions are saved to --out (default: outputs dir, git-ignored) so later
+analyses don't need to retrain.
+
+Config keys (defaults = the Lullaby solver):
+  h=64 hidden | L=1 GRU layers | do=0.2 dropout | wd=0.01 weight decay
+  ep=20 epochs | lr=0.002 | inp=now (or ctx: + EMA/baseline/trend columns)
+  tgt=lin (sigmoid x 600, weighted L1) | log (weighted L1 on log1p seconds)
+      | ord (120 ordinal thresholds every 5 s, weighted BCE, median readout)
+  frac=1.0 fraction of TRAINING sleepers kept (learning curve: how much
+      would more labelled nights help?)
+"""
+
+import argparse
+import os
+import time
+from concurrent.futures import ProcessPoolExecutor
+
+import numpy as np
+import torch
+from torch import nn
+
+from validate import seen_split, unseen_splits, wbmae  # noqa: E402 (sets sys.path)
+from validate_gru import Standardizer, _pad, sequences  # noqa: E402
+from physio_gbm import (BIN_EDGES, CAP_S, feature_names,  # noqa: E402
+                        metric_weights)
+
+DEFAULTS = dict(h=64, L=1, do=0.2, wd=1e-2, ep=20, lr=2e-3, inp="now",
+                tgt="lin", frac=1.0)
+ORD_STEP = 5.0
+ORD_THR = np.arange(ORD_STEP / 2, CAP_S, ORD_STEP, dtype=np.float32)  # 120
+LOG_CAP = float(np.log1p(CAP_S))
+
+GRIDS = {
+    "epochs": "ep=10;ep=15;ep=20;ep=25;ep=30",
+    "arch": ("h=32;h=128;L=2;do=0.1;do=0.3;do=0.4;wd=0.0;wd=0.1;"
+             "h=128,do=0.4;h=32,do=0.1"),
+    "inputs": "inp=ctx;inp=ctx,do=0.4;inp=ctx,h=128,do=0.4",
+    "target": "tgt=log;tgt=ord;tgt=ord,h=128",
+    "data": "frac=0.25;frac=0.5;frac=0.75",
+}
+
+
+def parse_config(s):
+    cfg = dict(DEFAULTS)
+    for kv in filter(None, s.split(",")):
+        k, v = kv.split("=")
+        cfg[k] = type(DEFAULTS[k])(v)
+    return cfg
+
+
+def config_name(cfg):
+    diff = [f"{k}={cfg[k]}" for k in DEFAULTS if cfg[k] != DEFAULTS[k]]
+    return ",".join(diff) or "default"
+
+
+# ---------------------------------------------------------------------------
+# Inputs and model
+# ---------------------------------------------------------------------------
+def make_inputs(X, tr, kind):
+    """Network inputs; the scaler sees training rows only."""
+    n_feat = len(feature_names())
+    hi = 2 + n_feat if kind == "now" else X.shape[1]
+    std = Standardizer().fit(X[tr, 2:hi])
+    elapsed = X[:, 0:1]
+    t = np.concatenate([np.log1p(elapsed / 60.0) / 3.0, elapsed / 1500.0], 1)
+    return np.concatenate([std.transform(X[:, 2:hi]), t.astype(np.float32)], 1)
+
+
+class Net(nn.Module):
+    def __init__(self, n_in, cfg):
+        super().__init__()
+        h, do = cfg["h"], cfg["do"]
+        self.tgt = cfg["tgt"]
+        self.inp = nn.Sequential(nn.Dropout(do), nn.Linear(n_in, h), nn.GELU())
+        self.gru = nn.GRU(h, h, num_layers=cfg["L"], batch_first=True,
+                          dropout=do if cfg["L"] > 1 else 0.0)
+        n_out = len(ORD_THR) if self.tgt == "ord" else 1
+        self.head = nn.Sequential(nn.Dropout(do), nn.Linear(h, n_out))
+
+    def forward(self, x):
+        out, _ = self.gru(self.inp(x))
+        return self.head(out)                       # raw outputs (B, T, n_out)
+
+    def loss(self, z, y, w):
+        if self.tgt == "lin":
+            e = (CAP_S * torch.sigmoid(z.squeeze(-1)) - y).abs()
+        elif self.tgt == "log":
+            e = (LOG_CAP * torch.sigmoid(z.squeeze(-1)) - torch.log1p(y)).abs()
+            e = e * 100.0                           # comparable loss scale
+        else:
+            thr = torch.as_tensor(ORD_THR, device=y.device)
+            lab = (y.unsqueeze(-1) > thr).float()
+            e = nn.functional.binary_cross_entropy_with_logits(
+                z, lab, reduction="none").mean(-1) * 100.0
+        return (w * e).sum() / w.sum()
+
+    def seconds(self, z):
+        if self.tgt == "lin":
+            return CAP_S * torch.sigmoid(z.squeeze(-1))
+        if self.tgt == "log":
+            return torch.expm1(LOG_CAP * torch.sigmoid(z.squeeze(-1)))
+        return ORD_STEP * (z > 0).float().sum(-1)   # median of the ordinal CDF
+
+
+def train_predict(inp, y, w, tr_seqs, te_seqs, cfg, seed):
+    torch.manual_seed(seed)
+    rng = np.random.default_rng(seed)
+    model = Net(inp.shape[1], cfg)
+    opt = torch.optim.AdamW(model.parameters(), lr=cfg["lr"],
+                            weight_decay=cfg["wd"])
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=cfg["ep"])
+    for _ in range(cfg["ep"]):
+        model.train()
+        order = rng.permutation(len(tr_seqs))
+        for b in range(0, len(order), 32):
+            chunk = [tr_seqs[i] for i in order[b:b + 32]]
+            x, yt, wt = _pad(chunk, [inp, y, w], "cpu")
+            loss = model.loss(model(x), yt, wt)
+            opt.zero_grad()
+            loss.backward()
+            nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            opt.step()
+        sched.step()
+    model.eval()
+    pred = np.zeros(len(y), np.float32)
+    with torch.no_grad():
+        for b in range(0, len(te_seqs), 64):
+            chunk = te_seqs[b:b + 64]
+            (x,) = _pad(chunk, [inp], "cpu")
+            p = model.seconds(model(x)).numpy()
+            for i, s in enumerate(chunk):
+                pred[s] = p[i, :len(s)]
+    return pred
+
+
+# ---------------------------------------------------------------------------
+# One (config, split) job; runs in a worker process
+# ---------------------------------------------------------------------------
+_TABLE = {}
+
+
+def _load(path):
+    if path not in _TABLE:
+        t = np.load(path)
+        _TABLE[path] = tuple(t[k] for k in
+                             ("X", "y", "recording", "subject", "onset"))
+    return _TABLE[path]
+
+
+def job(args):
+    table, cfg, split, n_seeds = args
+    torch.set_num_threads(1)
+    X, y, rec, sub, onset = _load(table)
+    if split == "seen":
+        tr, te = seen_split(sub, rec)
+    else:
+        tr, te = unseen_splits(sub, 5)[split]
+    if cfg["frac"] < 1.0:                # drop whole sleepers from training
+        subs = np.unique(sub[tr])
+        keep = np.random.default_rng(0).permutation(subs)[
+            :int(round(cfg["frac"] * len(subs)))]
+        tr = tr[np.isin(sub[tr], keep)]
+    inp = make_inputs(X, tr, cfg["inp"])
+    w = np.zeros(len(y), np.float32)
+    w[tr] = metric_weights(y[tr], rec[tr])
+    y32 = y.astype(np.float32)
+    tr_seqs, te_seqs = sequences(tr, rec, onset), sequences(te, rec, onset)
+    preds = np.stack([train_predict(inp, y32, w, tr_seqs, te_seqs, cfg, s)[te]
+                      for s in range(n_seeds)])
+    return split, te, preds                          # (n_seeds, len(te))
+
+
+# ---------------------------------------------------------------------------
+# Scoring
+# ---------------------------------------------------------------------------
+def bin_mae(y, p, rec):
+    """Mean over recordings of the MAE inside each true-target bin."""
+    edges = np.asarray(BIN_EDGES)
+    b = np.digitize(y, edges[1:-1])
+    out = []
+    for k in range(len(edges) - 1):
+        per_rec = [np.abs(p[m] - y[m]).mean()
+                   for r in np.unique(rec)
+                   for m in [(rec == r) & (b == k)] if m.any()]
+        out.append(float(np.mean(per_rec)))
+    return out
+
+
+def score(y, rec, unseen_pred, seen_te, seen_pred):
+    u = wbmae(y, np.clip(unseen_pred, 0, CAP_S), rec)
+    s = wbmae(y[seen_te], np.clip(seen_pred, 0, CAP_S), rec[seen_te])
+    return u, s, (u + s) / 2
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--table", default="feature_table.npz")
+    ap.add_argument("--grid", default=None, choices=sorted(GRIDS))
+    ap.add_argument("--configs", default=None,
+                    help='";"-separated configs, e.g. "h=128,ep=15;tgt=log"')
+    ap.add_argument("--seeds", type=int, default=3)
+    ap.add_argument("--workers", type=int, default=max(1, os.cpu_count() - 1))
+    ap.add_argument("--out", default="tracks/sleep_onset/outputs/sweeps")
+    args = ap.parse_args()
+    spec = args.configs if args.configs is not None else GRIDS[args.grid or "epochs"]
+    cfgs = [parse_config(s) for s in spec.split(";")]
+
+    X, y, rec, sub, onset = _load(args.table)
+    seen_te = seen_split(sub, rec)[1]
+    print(f"{len(y)} windows | {len(np.unique(rec))} recordings | "
+          f"{len(np.unique(sub))} sleepers | {args.seeds} seeds | "
+          f"{len(cfgs)} configs")
+    os.makedirs(args.out, exist_ok=True)
+    t0 = time.time()
+
+    splits = list(range(5)) + ["seen"]
+    jobs = [(args.table, c, s, args.seeds) for c in cfgs for s in splits]
+    with ProcessPoolExecutor(args.workers) as ex:
+        results = list(ex.map(job, jobs))
+
+    hdr = (f"{'config':<22}{'unseen':>8}{'seen':>8}{'FINAL':>8}"
+           f"{'1-seed FINAL':>16}   bin MAE unseen | seen "
+           "([0,40) [40,90) [90,300) [300,600])")
+    print("\n" + hdr)
+    for i, cfg in enumerate(cfgs):
+        un = np.zeros((args.seeds, len(y)), np.float32)
+        for split, te, preds in results[i * 6:(i + 1) * 6]:
+            if split == "seen":
+                sn = preds
+            else:
+                un[:, te] = preds
+        u, s, f = score(y, rec, un.mean(0), seen_te, sn.mean(0))
+        singles = [score(y, rec, un[k], seen_te, sn[k])[2]
+                   for k in range(args.seeds)]
+        bu = bin_mae(y, np.clip(un.mean(0), 0, CAP_S), rec)
+        bs = bin_mae(y[seen_te], np.clip(sn.mean(0), 0, CAP_S), rec[seen_te])
+        name = config_name(cfg)
+        print(f"{name:<22}{u:>8.1f}{s:>8.1f}{f:>8.1f}"
+              f"{np.mean(singles):>10.1f} +/-{np.std(singles):>3.1f}   "
+              + " ".join(f"{v:5.1f}" for v in bu) + " | "
+              + " ".join(f"{v:5.1f}" for v in bs))
+        np.savez_compressed(os.path.join(args.out, f"{name}.npz"),
+                            unseen=un, seen=sn, seen_te=seen_te)
+    print(f"\n({time.time() - t0:.0f} s) W-bMAE seconds, lower is better. "
+          "FINAL uses the seed-averaged prediction; '1-seed' is the mean "
+          "+/- sd of single-seed FINALs.")
+
+
+if __name__ == "__main__":
+    main()
