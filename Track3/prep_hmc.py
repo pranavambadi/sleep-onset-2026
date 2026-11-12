@@ -52,8 +52,10 @@ def convert(edf):
     sig = raw.get_data(picks=CHANNELS) * 1e6    # volts -> microvolts
     if fs != FS_OUT:
         sig = resample_poly(sig, FS_OUT, int(fs), axis=-1)
-    X, stage, t = [], [], []
+    X, stage, t, lights_off = [], [], [], 0.0
     for line in open(txt):
+        if "Lights off" in line and lights_off == 0.0:
+            lights_off = float(line.split(",")[2])
         m = re.search(r",\s*([\d.]+),\s*30,\s*Sleep stage (\w+)", line)
         if not m or m.group(2) not in STAGES:
             continue
@@ -65,7 +67,7 @@ def convert(edf):
         t += [float(m.group(1)) + 5 * k for k in range(6)]
     X = np.clip(np.concatenate(X), -30000, 30000).astype(np.float16)
     np.savez(out + ".tmp.npz", X=X, stage=np.array(stage, np.int8),
-             t=np.array(t, np.float32))
+             t=np.array(t, np.float32), lights_off=lights_off)
     os.replace(out + ".tmp.npz", out)
     return name, len(X)
 
@@ -78,8 +80,41 @@ def main():
         for name, n in ex.map(convert, edfs):
             if n:
                 print(name, n, flush=True)
-    done = glob.glob(os.path.join(DST, "SN*.npz"))
+    done = sorted(glob.glob(os.path.join(DST, "SN*.npz")))
     print(f"{len(done)} recordings converted in {DST}")
+    onset_sequences(done)
+
+
+def onset_sequences(files):
+    """Muse-like streams: first epoch after lights-off -> first N2 (+300 s).
+
+    Keeps nights whose latency is 60-1500 s, the range of the Muse release.
+    Same keys as the Muse tables: y = seconds to first N2 clipped to
+    [0, 600], onset = window start from stream start, post = after onset.
+    """
+    X, y, rec, onset, post = [], [], [], [], []
+    for i, f in enumerate(files):
+        d = np.load(f)
+        t, stage = d["t"], d["stage"]
+        start = 30.0 * np.ceil(float(d["lights_off"]) / 30.0)
+        n2 = t[(stage == 2) & (t >= start)]
+        if not len(n2) or not 60 <= n2[0] - start <= 1500:
+            continue
+        keep = (t >= start) & (t < n2[0] + 300)
+        if not np.allclose(np.diff(t[keep]), 5.0):      # unscored gap
+            continue
+        end = t[keep] - start + 5.0
+        X.append(d["X"][keep])
+        y.append(np.clip(n2[0] - start - end, 0, 600.0))
+        post.append(end > n2[0] - start + 1e-6)
+        onset.append(end - 5.0)
+        rec.append(np.full(keep.sum(), 100000 + i))
+    out = os.path.join(os.path.dirname(DST), "hmc_onset.npz")
+    np.savez(out, X=np.concatenate(X), y=np.concatenate(y),
+             recording=np.concatenate(rec), onset=np.concatenate(onset),
+             post=np.concatenate(post))
+    print(f"{len(X)} of {len(files)} nights have a 60-1500 s lights-off to "
+          f"N2 latency -> {out}")
 
 
 if __name__ == "__main__":

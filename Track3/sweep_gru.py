@@ -29,6 +29,9 @@ Config keys (defaults = the Lullaby solver):
   cols="" extra column groups, "+"-separated name prefixes, for tables that
       carry a `names` array (build_event_table.py), e.g. cols=fm_sp+fm_kc+sem
       or cols=all for every extra column
+  aux=0.0 weight of an auxiliary "already asleep" output trained on the
+      post-onset windows of a full table (build_full_table.py). Training-time
+      only: test sequences never contain post-onset windows
   frac=1.0 fraction of TRAINING sleepers kept (learning curve: how much
       would more labelled nights help?)
 """
@@ -48,7 +51,7 @@ from physio_gbm import (BIN_EDGES, CAP_S, feature_names,  # noqa: E402
                         metric_weights)
 
 DEFAULTS = dict(h=64, L=1, do=0.2, wd=1e-2, ep=20, lr=2e-3, inp="now",
-                tgt="lin", frac=1.0, cols="")
+                tgt="lin", frac=1.0, cols="", aux=0.0)
 ORD_STEP = 5.0
 ORD_THR = np.arange(ORD_STEP / 2, CAP_S, ORD_STEP, dtype=np.float32)  # 120
 LOG_CAP = float(np.log1p(CAP_S))
@@ -60,6 +63,8 @@ GRIDS = {
     "inputs": "inp=ctx;inp=ctx,do=0.4;inp=ctx,h=128,do=0.4",
     "target": "tgt=log;tgt=ord;tgt=ord,h=128",
     "data": "frac=0.25;frac=0.5;frac=0.75",
+    # needs --table tracks/sleep_onset/data/full_table.npz
+    "aux": "cols=all;cols=all,aux=0.3;cols=all,aux=1.0;cols=all,aux=3.0",
     # needs --table tracks/sleep_onset/data/event_table.npz
     "events": ("cols=;cols=all;cols=fm_logpow+fm_relpow+fm_theta+fm_slow;"
                "cols=fm_sp+fm_th+fm_kc;cols=fm_ap+fm_al+post_ap+post_al;"
@@ -110,10 +115,12 @@ class Net(nn.Module):
                           dropout=do if cfg["L"] > 1 else 0.0)
         n_out = len(ORD_THR) if self.tgt == "ord" else 1
         self.head = nn.Sequential(nn.Dropout(do), nn.Linear(h, n_out))
+        self.aux = nn.Linear(h, 1) if cfg["aux"] > 0 else None
 
-    def forward(self, x):
+    def forward(self, x, with_aux=False):
         out, _ = self.gru(self.inp(x))
-        return self.head(out)                       # raw outputs (B, T, n_out)
+        z = self.head(out)                          # raw outputs (B, T, n_out)
+        return (z, self.aux(out).squeeze(-1)) if with_aux else z
 
     def loss(self, z, y, w):
         if self.tgt == "lin":
@@ -136,7 +143,8 @@ class Net(nn.Module):
         return ORD_STEP * (z > 0).float().sum(-1)   # median of the ordinal CDF
 
 
-def train_predict(inp, y, w, tr_seqs, te_seqs, cfg, seed):
+def train_predict(inp, y, w, tr_seqs, te_seqs, cfg, seed, asleep=None,
+                  real=None):
     torch.manual_seed(seed)
     rng = np.random.default_rng(seed)
     model = Net(inp.shape[1], cfg)
@@ -148,8 +156,17 @@ def train_predict(inp, y, w, tr_seqs, te_seqs, cfg, seed):
         order = rng.permutation(len(tr_seqs))
         for b in range(0, len(order), 32):
             chunk = [tr_seqs[i] for i in order[b:b + 32]]
-            x, yt, wt = _pad(chunk, [inp, y, w], "cpu")
-            loss = model.loss(model(x), yt, wt)
+            if cfg["aux"] > 0:
+                x, yt, wt, at, rt = _pad(chunk, [inp, y, w, asleep, real],
+                                         "cpu")
+                z, a = model(x, with_aux=True)
+                bce = nn.functional.binary_cross_entropy_with_logits(
+                    a, at, reduction="none")
+                loss = (model.loss(z, yt, wt)
+                        + cfg["aux"] * 100.0 * (rt * bce).sum() / rt.sum())
+            else:
+                x, yt, wt = _pad(chunk, [inp, y, w], "cpu")
+                loss = model.loss(model(x), yt, wt)
             opt.zero_grad()
             loss.backward()
             nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -182,20 +199,25 @@ def _load(path, rows="all"):
         if rows == "train" and "split" in t.files:
             keep = t["split"] == 0
         names = t["names"] if "names" in t.files else None
+        post = t["post"][keep] if "post" in t.files else None
         _TABLE[path, rows] = tuple(
             t[k][keep] for k in ("X", "y", "recording", "subject", "onset")
-        ) + (names,)
+        ) + (names, post)
     return _TABLE[path, rows]
 
 
 def job(args):
     table, cfg, split, n_seeds, rows = args
     torch.set_num_threads(1)
-    X, y, rec, sub, onset, names = _load(table, rows)
+    X, y, rec, sub, onset, names, post = _load(table, rows)
     if split == "seen":
         tr, te = seen_split(sub, rec)
     else:
         tr, te = unseen_splits(sub, 5)[split]
+    if post is not None:                 # full table: never TEST on post rows
+        te = te[~post[te]]
+        if cfg["aux"] <= 0:
+            tr = tr[~post[tr]]
     if cfg["frac"] < 1.0:                # drop whole sleepers from training
         subs = np.unique(sub[tr])
         keep = np.random.default_rng(0).permutation(subs)[
@@ -203,10 +225,14 @@ def job(args):
         tr = tr[np.isin(sub[tr], keep)]
     inp = make_inputs(X, tr, cfg["inp"], cfg["cols"], names)
     w = np.zeros(len(y), np.float32)
-    w[tr] = metric_weights(y[tr], rec[tr])
+    pre = tr if post is None else tr[~post[tr]]
+    w[pre] = metric_weights(y[pre], rec[pre])    # post rows: no regression
     y32 = y.astype(np.float32)
+    asleep = None if post is None else post.astype(np.float32)
+    real = np.ones(len(y), np.float32)
     tr_seqs, te_seqs = sequences(tr, rec, onset), sequences(te, rec, onset)
-    preds = np.stack([train_predict(inp, y32, w, tr_seqs, te_seqs, cfg, s)[te]
+    preds = np.stack([train_predict(inp, y32, w, tr_seqs, te_seqs, cfg, s,
+                                    asleep, real)[te]
                       for s in range(n_seeds)])
     return split, te, preds                          # (n_seeds, len(te))
 
@@ -249,8 +275,11 @@ def main():
     spec = args.configs if args.configs is not None else GRIDS[args.grid or "epochs"]
     cfgs = [parse_config(s) for s in spec.split(";")]
 
-    X, y, rec, sub, onset, _ = _load(args.table, args.rows)
+    X, y, rec, sub, onset, _, post = _load(args.table, args.rows)
     seen_te = seen_split(sub, rec)[1]
+    if post is not None:
+        seen_te = seen_te[~post[seen_te]]
+    pre = np.ones(len(y), bool) if post is None else ~post
     print(f"{len(y)} windows | {len(np.unique(rec))} recordings | "
           f"{len(np.unique(sub))} sleepers | {args.seeds} seeds | "
           f"{len(cfgs)} configs")
@@ -274,10 +303,12 @@ def main():
                 sn = preds
             else:
                 un[:, te] = preds
-        u, s, f = score(y, rec, un.mean(0), seen_te, sn.mean(0))
-        singles = [score(y, rec, un[k], seen_te, sn[k])[2]
+        yp, rp, unp = y[pre], rec[pre], un[:, pre]
+        pos = np.cumsum(pre) - 1                 # row -> index among pre rows
+        u, s, f = score(yp, rp, unp.mean(0), pos[seen_te], sn.mean(0))
+        singles = [score(yp, rp, unp[k], pos[seen_te], sn[k])[2]
                    for k in range(args.seeds)]
-        bu = bin_mae(y, np.clip(un.mean(0), 0, CAP_S), rec)
+        bu = bin_mae(yp, np.clip(unp.mean(0), 0, CAP_S), rp)
         bs = bin_mae(y[seen_te], np.clip(sn.mean(0), 0, CAP_S), rec[seen_te])
         name = config_name(cfg)
         print(f"{name[:40]:<42}{u:>8.1f}{s:>8.1f}{f:>8.1f}"
@@ -286,8 +317,10 @@ def main():
               + " ".join(f"{v:5.1f}" for v in bs))
         tag = "" if args.rows == "all" and "event" not in args.table else \
             f"__{args.rows}"
+        if post is not None:
+            tag = "__full"
         np.savez_compressed(os.path.join(args.out, f"{name}{tag}.npz"),
-                            unseen=un, seen=sn, seen_te=seen_te)
+                            unseen=un[:, pre], seen=sn, seen_te=pos[seen_te])
     print(f"\n({time.time() - t0:.0f} s) W-bMAE seconds, lower is better. "
           "FINAL uses the seed-averaged prediction; '1-seed' is the mean "
           "+/- sd of single-seed FINALs.")
