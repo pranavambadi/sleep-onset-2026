@@ -28,7 +28,8 @@ from torch import nn
 
 from validate import seen_split, unseen_splits  # noqa: E402 (sets sys.path)
 from validate_gru import Standardizer, sequences  # noqa: E402
-from sweep_gru import bin_mae, score  # noqa: E402
+from sweep_gru import (N_DIST, ORD_STEP, bin_mae, dist_decision,  # noqa: E402
+                       score)
 from physio_gbm import (BIN_EDGES, BIN_WEIGHTS, CAP_S,  # noqa: E402
                         metric_weights)
 
@@ -62,13 +63,16 @@ class Encoder(nn.Module):
 
 
 class CnnGru(nn.Module):
-    def __init__(self, n_extra, hidden=64, dropout=0.2, n_chans=4):
+    def __init__(self, n_extra, hidden=64, dropout=0.2, n_chans=4,
+                 dist=False):
         super().__init__()
+        self.dist = dist
         self.enc = Encoder(n_chans)
         self.inp = nn.Sequential(nn.Dropout(dropout),
                                  nn.Linear(64 + n_extra, hidden), nn.GELU())
         self.gru = nn.GRU(hidden, hidden, batch_first=True)
-        self.head = nn.Sequential(nn.Dropout(dropout), nn.Linear(hidden, 1))
+        self.head = nn.Sequential(nn.Dropout(dropout),
+                                  nn.Linear(hidden, N_DIST if dist else 1))
         self.aux = nn.Linear(hidden, 1)          # "already asleep" logit
 
     def forward(self, raw, extra, with_aux=False):
@@ -76,7 +80,9 @@ class CnnGru(nn.Module):
         B, T = raw.shape[:2]
         e = self.enc(raw.flatten(0, 1)).view(B, T, -1)
         out, _ = self.gru(self.inp(torch.cat([e, extra], -1)))
-        p = CAP_S * torch.sigmoid(self.head(out).squeeze(-1))
+        p = self.head(out)               # dist: logits over remaining time
+        if not self.dist:
+            p = CAP_S * torch.sigmoid(p.squeeze(-1))
         return (p, self.aux(out).squeeze(-1)) if with_aux else p
 
 
@@ -150,7 +156,7 @@ def run_split(raw, extra, y, rec, onset, post, tr, te, args, seed, device):
     w[pre] = metric_weights(y[pre], rec[pre])
     tr_seqs, te_seqs = sequences(tr, rec, onset), sequences(te, rec, onset)
     model = CnnGru(extra.shape[1], args.hidden,
-                   n_chans=raw.shape[1]).to(device)
+                   n_chans=raw.shape[1], dist=args.tgt == "dist").to(device)
     if args.init:
         model.enc.load_state_dict(torch.load(args.init, map_location=device,
                                              weights_only=True))
@@ -176,7 +182,15 @@ def run_split(raw, extra, y, rec, onset, post, tr, te, args, seed, device):
             R, E, Y, W, A, M = batch(chunk, raw, extra, y, w, device,
                                      flip=True, post=post, phase=args.phase)
             p, a = model(R, E, with_aux=True)
-            loss = (W * (p - Y).abs()).sum() / W.sum()
+            if args.tgt == "dist":       # unweighted likelihood, pre-onset
+                lab = torch.clamp(torch.round(Y / ORD_STEP), 0, N_DIST - 1)
+                ce = nn.functional.cross_entropy(
+                    p.flatten(0, 1), lab.long().flatten(),
+                    reduction="none").view_as(Y)
+                m = (W > 0).float()
+                loss = 20.0 * (m * ce).sum() / m.sum()
+            else:
+                loss = (W * (p - Y).abs()).sum() / W.sum()
             if args.aux > 0:
                 bce = nn.functional.binary_cross_entropy_with_logits(
                     a, A, reduction="none")
@@ -195,7 +209,11 @@ def run_split(raw, extra, y, rec, onset, post, tr, te, args, seed, device):
         for b in range(0, len(te_seqs), 16):
             chunk = te_seqs[b:b + 16]
             R, E = batch(chunk, raw, extra, y, w, device)[:2]
-            p = model(R, E).cpu().numpy()
+            p = model(R, E)
+            if args.tgt == "dist":       # metric-optimal decision, on CPU
+                p = dist_decision(torch.softmax(p.cpu().float(), -1),
+                                  E[..., -1].cpu() * 1500.0)
+            p = p.cpu().numpy()
             for i, s in enumerate(chunk):
                 pred[s] = p[i, :len(s)]
     return pred[te]
@@ -225,6 +243,9 @@ def main():
                          "for the PSG-pretrained encoder)")
     ap.add_argument("--device", default="mps" if torch.backends.mps.is_available()
                     else "cuda" if torch.cuda.is_available() else "cpu")
+    ap.add_argument("--tgt", default="lin", choices=["lin", "dist"],
+                    help="dist: distribution over remaining time + "
+                         "metric-optimal decision (see sweep_gru.py)")
     ap.add_argument("--seed-start", type=int, default=0,
                     help="first seed (to add seeds to an earlier run)")
     ap.add_argument("--phase", action="store_true",
@@ -302,6 +323,7 @@ def main():
     tag = args.tag or f"cnn_{args.mode}_ep{args.epochs}_aux{args.aux:g}" + (
         "_deriv" if args.deriv else "") + ("_init" if args.init else "") + ("_psg" if args.psg else "") + ("_frozen" if args.freeze else "") + (
         "_phase" if args.phase else "") + (
+        "_dist" if args.tgt == "dist" else "") + (
         f"_s{args.seed_start}" if args.seed_start else "")
     print(f"\n{'model':<34}{'unseen':>8}{'seen':>8}{'FINAL':>8}{'1-seed':>14}"
           "   bin MAE unseen | seen")

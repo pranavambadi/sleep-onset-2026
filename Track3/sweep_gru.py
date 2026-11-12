@@ -26,6 +26,9 @@ Config keys (defaults = the Lullaby solver):
   ep=20 epochs | lr=0.002 | inp=now (or ctx: + EMA/baseline/trend columns)
   tgt=lin (sigmoid x 600, weighted L1) | log (weighted L1 on log1p seconds)
       | ord (120 ordinal thresholds every 5 s, weighted BCE, median readout)
+      | dist (121-class distribution over remaining time in 5-s steps, the
+        last class = 600 s or more; UNWEIGHTED cross-entropy, then the
+        prediction that minimises the expected W-bMAE under it)
   cols="" extra column groups, "+"-separated name prefixes, for tables that
       carry a `names` array (build_event_table.py), e.g. cols=fm_sp+fm_kc+sem
       or cols=all for every extra column
@@ -55,6 +58,36 @@ DEFAULTS = dict(h=64, L=1, do=0.2, wd=1e-2, ep=20, lr=2e-3, inp="now",
 ORD_STEP = 5.0
 ORD_THR = np.arange(ORD_STEP / 2, CAP_S, ORD_STEP, dtype=np.float32)  # 120
 LOG_CAP = float(np.log1p(CAP_S))
+
+N_DIST = 121                 # remaining time 0, 5, ..., 595 s and ">= 600"
+
+
+def dist_decision(prob, elapsed):
+    """Prediction minimising the expected W-bMAE under P(remaining time).
+
+    prob (..., 121), elapsed (...) seconds. If the remaining time is r, the
+    onset is T = elapsed + r, which fixes how many windows of that night
+    fall in each metric bin; the cost of an error on this window is then
+    bin weight / (windows in the bin * sum of non-empty bin weights). The
+    minimiser of a weighted absolute error is the weighted median.
+    """
+    r = ORD_STEP * torch.arange(N_DIST, dtype=prob.dtype, device=prob.device)
+    T = elapsed.unsqueeze(-1) + r
+    T[..., -1] += 150.0                              # ">= 600": typical excess
+    n = T / ORD_STEP                                 # windows before onset
+    cnt = torch.stack([n.clamp(max=8.0), (n - 8).clamp(0, 10),
+                       (n - 18).clamp(0, 42), (n - 60).clamp(min=0)], -1)
+    bw = torch.tensor([10.0, 5.0, 3.0, 1.0], dtype=prob.dtype)
+    tot = ((cnt > 0).to(prob.dtype) * bw).sum(-1)
+    b = torch.bucketize(r, torch.tensor([40.0, 90.0, 300.0]), right=True)
+    b = b.expand(T.shape).unsqueeze(-1)
+    cost = bw[b.squeeze(-1)] / (cnt.gather(-1, b).squeeze(-1).clamp(min=1.0)
+                                * tot)
+    v = prob * cost
+    c = v.cumsum(-1)
+    k = (c >= 0.5 * c[..., -1:]).to(torch.int64).argmax(-1)
+    return ORD_STEP * k.to(prob.dtype)
+
 
 GRIDS = {
     "epochs": "ep=10;ep=15;ep=20;ep=25;ep=30",
@@ -113,7 +146,7 @@ class Net(nn.Module):
         self.inp = nn.Sequential(nn.Dropout(do), nn.Linear(n_in, h), nn.GELU())
         self.gru = nn.GRU(h, h, num_layers=cfg["L"], batch_first=True,
                           dropout=do if cfg["L"] > 1 else 0.0)
-        n_out = len(ORD_THR) if self.tgt == "ord" else 1
+        n_out = {"ord": len(ORD_THR), "dist": N_DIST}.get(self.tgt, 1)
         self.head = nn.Sequential(nn.Dropout(do), nn.Linear(h, n_out))
         self.aux = nn.Linear(h, 1) if cfg["aux"] > 0 else None
 
@@ -128,6 +161,11 @@ class Net(nn.Module):
         elif self.tgt == "log":
             e = (LOG_CAP * torch.sigmoid(z.squeeze(-1)) - torch.log1p(y)).abs()
             e = e * 100.0                           # comparable loss scale
+        elif self.tgt == "dist":
+            lab = torch.clamp(torch.round(y / ORD_STEP), 0, N_DIST - 1).long()
+            e = nn.functional.cross_entropy(z.flatten(0, 1), lab.flatten(),
+                                            reduction="none").view_as(y) * 20.0
+            w = (w > 0).float()                     # every window counts once
         else:
             thr = torch.as_tensor(ORD_THR, device=y.device)
             lab = (y.unsqueeze(-1) > thr).float()
@@ -135,7 +173,9 @@ class Net(nn.Module):
                 z, lab, reduction="none").mean(-1) * 100.0
         return (w * e).sum() / w.sum()
 
-    def seconds(self, z):
+    def seconds(self, z, elapsed=None):
+        if self.tgt == "dist":
+            return dist_decision(torch.softmax(z, -1), elapsed)
         if self.tgt == "lin":
             return CAP_S * torch.sigmoid(z.squeeze(-1))
         if self.tgt == "log":
@@ -178,7 +218,7 @@ def train_predict(inp, y, w, tr_seqs, te_seqs, cfg, seed, asleep=None,
         for b in range(0, len(te_seqs), 64):
             chunk = te_seqs[b:b + 64]
             (x,) = _pad(chunk, [inp], "cpu")
-            p = model.seconds(model(x)).numpy()
+            p = model.seconds(model(x), x[..., -1] * 1500.0).numpy()
             for i, s in enumerate(chunk):
                 pred[s] = p[i, :len(s)]
     return pred
