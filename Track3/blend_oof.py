@@ -54,6 +54,9 @@ MEMBERS = {
                  "cnn_cnn_ep20_aux1_deriv_init_left_s1"],    # seeds 0, 1, 2
     "cnn_left": ["cnn_cnn_ep20_aux1_deriv_left",
                  "cnn_cnn_ep20_aux1_deriv_left_s1"],         # scratch control
+    "cnn_joint_cross": ["cnn_joint_cross"],     # HMC + BOAS encoder, 3 seeds
+    "cnn_joint_left": ["cnn_joint_left"],
+    "dist256boas": [f"h=256,do=0.35,tgt=dist,{C.replace('psg_p', 'psg_p+boas_p')}__full"],
     "prefix": ["prefix_h64_ep20_k12"],
 }
 DEFAULT = "dist256,dist128,l1,cnn_hmc,cnn_hmc_dist,cnn_boas"

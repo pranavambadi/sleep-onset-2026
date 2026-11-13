@@ -35,6 +35,10 @@ Config keys (defaults = the Lullaby solver):
   aux=0.0 weight of an auxiliary "already asleep" output trained on the
       post-onset windows of a full table (build_full_table.py). Training-time
       only: test sequences never contain post-onset windows
+  nz=0.0 fraction of TRAINING nights treated as noisy; nzm=drop removes
+      them from training, nzm=down keeps them at weight 0.3 (needs aux>0),
+      nzm=rand removes the same number of random nights (control). Noise
+      score: see night_noise(). Test nights are never removed or reweighted
   frac=1.0 fraction of TRAINING sleepers kept (learning curve: how much
       would more labelled nights help?)
 """
@@ -42,7 +46,7 @@ Config keys (defaults = the Lullaby solver):
 import argparse
 import os
 import time
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, as_completed
 
 import numpy as np
 import torch
@@ -54,7 +58,7 @@ from physio_gbm import (BIN_EDGES, CAP_S, feature_names,  # noqa: E402
                         metric_weights)
 
 DEFAULTS = dict(h=64, L=1, do=0.2, wd=1e-2, ep=20, lr=2e-3, inp="now",
-                tgt="lin", frac=1.0, cols="", aux=0.0)
+                tgt="lin", frac=1.0, cols="", aux=0.0, nz=0.0, nzm="drop")
 ORD_STEP = 5.0
 ORD_THR = np.arange(ORD_STEP / 2, CAP_S, ORD_STEP, dtype=np.float32)  # 120
 LOG_CAP = float(np.log1p(CAP_S))
@@ -155,7 +159,7 @@ class Net(nn.Module):
         z = self.head(out)                          # raw outputs (B, T, n_out)
         return (z, self.aux(out).squeeze(-1)) if with_aux else z
 
-    def loss(self, z, y, w):
+    def loss(self, z, y, w, q=None):
         if self.tgt == "lin":
             e = (CAP_S * torch.sigmoid(z.squeeze(-1)) - y).abs()
         elif self.tgt == "log":
@@ -171,6 +175,8 @@ class Net(nn.Module):
             lab = (y.unsqueeze(-1) > thr).float()
             e = nn.functional.binary_cross_entropy_with_logits(
                 z, lab, reduction="none").mean(-1) * 100.0
+        if q is not None:                           # per-night weights
+            w = w * q
         return (w * e).sum() / w.sum()
 
     def seconds(self, z, elapsed=None):
@@ -202,7 +208,7 @@ def train_predict(inp, y, w, tr_seqs, te_seqs, cfg, seed, asleep=None,
                 z, a = model(x, with_aux=True)
                 bce = nn.functional.binary_cross_entropy_with_logits(
                     a, at, reduction="none")
-                loss = (model.loss(z, yt, wt)
+                loss = (model.loss(z, yt, wt, rt)
                         + cfg["aux"] * 100.0 * (rt * bce).sum() / rt.sum())
             else:
                 x, yt, wt = _pad(chunk, [inp, y, w], "cpu")
@@ -268,6 +274,23 @@ def _splits(path, sub, rec, split):
     return tr, te
 
 
+def night_noise(X, rec, nights):
+    """Noise score of each night (higher = noisier): mean rank of (a) the
+    fraction of windows with a flat / saturated / non-finite channel and
+    (b, c) the night's median 30-45 Hz log power, frontal and posterior
+    (poor contact and muscle). A whole-night statistic: used ONLY to choose
+    or weight TRAINING nights, never as a model input and never at test."""
+    fn = feature_names()
+    col = {n: X[:, 2 + fn.index(n)] for n in
+           ("n_valid_channels", "front_logpow_high", "post_logpow_high")}
+    parts = np.array([[np.mean(col["n_valid_channels"][m] < 4),
+                       np.nanmedian(col["front_logpow_high"][m]),
+                       np.nanmedian(col["post_logpow_high"][m])]
+                      for m in (rec == r for r in nights)])
+    parts = np.nan_to_num(parts, nan=np.nanmax(parts))
+    return parts.argsort(0).argsort(0).mean(1)
+
+
 def job(args):
     table, cfg, split, n_seeds, rows = args
     torch.set_num_threads(1)
@@ -282,13 +305,26 @@ def job(args):
         keep = np.random.default_rng(0).permutation(subs)[
             :int(round(cfg["frac"] * len(subs)))]
         tr = tr[np.isin(sub[tr], keep)]
+    real = np.ones(len(y), np.float32)
+    if cfg["nz"] > 0:                    # noisy TRAINING nights: drop / weight
+        nights = np.unique(rec[tr])
+        k = int(round(cfg["nz"] * len(nights)))
+        if cfg["nzm"] == "rand":
+            pick = np.random.default_rng(0).permutation(nights)[:k]
+        else:
+            pick = nights[np.argsort(-night_noise(X, rec, nights))[:k]]
+        hit = np.isin(rec, pick)
+        if cfg["nzm"] == "down":
+            assert cfg["aux"] > 0
+            real[hit] = 0.3
+        else:
+            tr = tr[~hit[tr]]
     inp = make_inputs(X, tr, cfg["inp"], cfg["cols"], names)
     w = np.zeros(len(y), np.float32)
     pre = tr if post is None else tr[~post[tr]]
     w[pre] = metric_weights(y[pre], rec[pre])    # post rows: no regression
     y32 = y.astype(np.float32)
     asleep = None if post is None else post.astype(np.float32)
-    real = np.ones(len(y), np.float32)
     tr_seqs, te_seqs = sequences(tr, rec, onset), sequences(te, rec, onset)
     preds = np.stack([train_predict(inp, y32, w, tr_seqs, te_seqs, cfg, s,
                                     asleep, real)[te]
@@ -351,7 +387,12 @@ def main():
     jobs = [(args.table, c, s, args.seeds, args.rows)
             for c in cfgs for s in splits]
     with ProcessPoolExecutor(args.workers) as ex:
-        results = list(ex.map(job, jobs))
+        futs = [ex.submit(job, j) for j in jobs]
+        for n, f in enumerate(as_completed(futs), 1):   # progress: a stall
+            f.result()                                  # or crash shows early
+            print(f"  job {n}/{len(jobs)} done ({time.time() - t0:.0f} s)",
+                  flush=True)
+        results = [f.result() for f in futs]
 
     hdr = (f"{'config':<42}{'unseen':>8}{'seen':>8}{'FINAL':>8}"
            f"{'1-seed FINAL':>16}   bin MAE unseen | seen "

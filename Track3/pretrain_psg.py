@@ -43,7 +43,7 @@ def main():
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--src", default=SRC,
                     help="folder of per-night npz files (prep_hmc.py or "
-                         "prep_boas.py)")
+                         "prep_boas.py); comma-separated to pool corpora")
     ap.add_argument("--name", default="psg_encoder",
                     help="output name: outputs/<name>.pt and <name>_head.pt")
     ap.add_argument("--device", default="mps" if torch.backends.mps.is_available()
@@ -52,7 +52,8 @@ def main():
     torch.manual_seed(args.seed)
     rng = np.random.default_rng(args.seed)
 
-    files = sorted(glob.glob(os.path.join(args.src, "*.npz")))
+    files = [f for s in args.src.split(",")          # several corpora: a,b
+             for f in sorted(glob.glob(os.path.join(s, "*.npz")))]
     held = set(rng.permutation(len(files))[:max(1, len(files) // 10)].tolist())
     Xs, ys, is_val = [], [], []
     for i, f in enumerate(files):
