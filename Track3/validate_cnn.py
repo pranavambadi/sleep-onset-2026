@@ -145,7 +145,9 @@ def batch(seqs, raw, extra, y, w, device, flip=False, post=None, phase=False):
     return [torch.from_numpy(a).to(device) for a in (R, E, Y, W, A, M)]
 
 
-def run_split(raw, extra, y, rec, onset, post, tr, te, args, seed, device):
+def run_split(raw, extra, y, rec, onset, post, tr, te, args, seed, device,
+              keep=None):
+    """keep: a list that receives the trained state_dict (train_final.py)."""
     torch.manual_seed(seed)
     np.random.seed(seed)
     te = te[~post[te]]                   # never test on post-onset windows
@@ -154,7 +156,8 @@ def run_split(raw, extra, y, rec, onset, post, tr, te, args, seed, device):
         tr = pre
     w = np.zeros(len(y), np.float32)
     w[pre] = metric_weights(y[pre], rec[pre])
-    tr_seqs, te_seqs = sequences(tr, rec, onset), sequences(te, rec, onset)
+    tr_seqs = sequences(tr, rec, onset)
+    te_seqs = sequences(te, rec, onset) if len(te) else []
     model = CnnGru(extra.shape[1], args.hidden,
                    n_chans=raw.shape[1], dist=args.tgt == "dist").to(device)
     if args.init:
@@ -204,6 +207,9 @@ def run_split(raw, extra, y, rec, onset, post, tr, te, args, seed, device):
     print(f"      seed {seed} final train loss {tot / len(tr_seqs):.1f}",
           flush=True)
     model.eval()
+    if keep is not None:
+        keep.append({k: v.detach().cpu().clone()
+                     for k, v in model.state_dict().items()})
     pred = np.zeros(len(y), np.float32)
     with torch.no_grad():
         for b in range(0, len(te_seqs), 16):

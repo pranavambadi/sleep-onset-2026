@@ -190,7 +190,8 @@ class Net(nn.Module):
 
 
 def train_predict(inp, y, w, tr_seqs, te_seqs, cfg, seed, asleep=None,
-                  real=None):
+                  real=None, keep=None):
+    """keep: a list that receives the trained state_dict (train_final.py)."""
     torch.manual_seed(seed)
     rng = np.random.default_rng(seed)
     model = Net(inp.shape[1], cfg)
@@ -219,6 +220,9 @@ def train_predict(inp, y, w, tr_seqs, te_seqs, cfg, seed, asleep=None,
             opt.step()
         sched.step()
     model.eval()
+    if keep is not None:
+        keep.append({k: v.detach().clone()
+                     for k, v in model.state_dict().items()})
     pred = np.zeros(len(y), np.float32)
     with torch.no_grad():
         for b in range(0, len(te_seqs), 64):

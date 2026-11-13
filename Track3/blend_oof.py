@@ -58,6 +58,9 @@ MEMBERS = {
     "cnn_joint_left": ["cnn_joint_left"],
     "dist256boas": [f"h=256,do=0.35,tgt=dist,{C.replace('psg_p', 'psg_p+boas_p')}__full"],
     "prefix": ["prefix_h64_ep20_k12"],
+    # trajectory retrieval (validate_retrieval.py), no network
+    "retr_sup": ["retr_k=4096,d=8,proj=sup"],
+    "retr_pca": ["retr_k=1024"],
 }
 DEFAULT = "dist256,dist128,l1,cnn_hmc,cnn_hmc_dist,cnn_boas"
 
