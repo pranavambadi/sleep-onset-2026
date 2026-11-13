@@ -243,6 +243,11 @@ def main():
                          "for the PSG-pretrained encoder)")
     ap.add_argument("--device", default="mps" if torch.backends.mps.is_available()
                     else "cuda" if torch.cuda.is_available() else "cpu")
+    ap.add_argument("--ref", default="cross", choices=["cross", "left"],
+                    help="with --deriv: cross = [AF8-TP9, AF7-TP10] (matches "
+                         "the HMC encoder); left = [AF7-TP9, AF8-TP9], both "
+                         "frontal sites against the left mastoid (matches "
+                         "the BOAS headband encoder)")
     ap.add_argument("--tgt", default="lin", choices=["lin", "dist"],
                     help="dist: distribution over remaining time + "
                          "metric-optimal decision (see sweep_gru.py)")
@@ -260,7 +265,9 @@ def main():
     raw = np.load(RAW)["X"]
     y, rec, sub, onset, post = (t[k] for k in ("y", "recording", "subject",
                                                "onset", "post"))
-    if args.deriv:
+    if args.deriv and args.ref == "left":    # [AF7-TP9, AF8-TP9], as BOAS
+        raw = np.stack([raw[:, 1] - raw[:, 0], raw[:, 2] - raw[:, 0]], 1)
+    elif args.deriv:                         # [AF8-TP9, AF7-TP10], as HMC
         raw = np.stack([raw[:, 2] - raw[:, 0], raw[:, 1] - raw[:, 3]], 1)
     X = t["X"]
     n_muse = len(y)
@@ -324,6 +331,7 @@ def main():
         "_deriv" if args.deriv else "") + ("_init" if args.init else "") + ("_psg" if args.psg else "") + ("_frozen" if args.freeze else "") + (
         "_phase" if args.phase else "") + (
         "_dist" if args.tgt == "dist" else "") + (
+        "_left" if args.ref == "left" else "") + (
         f"_s{args.seed_start}" if args.seed_start else "")
     print(f"\n{'model':<34}{'unseen':>8}{'seen':>8}{'FINAL':>8}{'1-seed':>14}"
           "   bin MAE unseen | seen")

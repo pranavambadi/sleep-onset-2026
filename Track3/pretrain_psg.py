@@ -3,6 +3,8 @@
 Run from the repo root after `python Track3/prep_hmc.py`:
 
     python Track3/pretrain_psg.py                 # ~10 epochs on the Apple GPU
+    python Track3/pretrain_psg.py --src tracks/sleep_onset/data/external/boas_npz \
+        --name boas_encoder          # BOAS headband (prep_boas.py) instead
 
 Task: classify each 5-s window of [F4-M1, E1-M2] (the PSG stand-ins for the
 Muse derivations [AF8-TP9, AF7-TP10]) into W / N1 / N2 / N3 / REM, using the
@@ -39,13 +41,18 @@ def main():
     ap.add_argument("--batch", type=int, default=512)
     ap.add_argument("--lr", type=float, default=2e-3)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--src", default=SRC,
+                    help="folder of per-night npz files (prep_hmc.py or "
+                         "prep_boas.py)")
+    ap.add_argument("--name", default="psg_encoder",
+                    help="output name: outputs/<name>.pt and <name>_head.pt")
     ap.add_argument("--device", default="mps" if torch.backends.mps.is_available()
                     else "cuda" if torch.cuda.is_available() else "cpu")
     args = ap.parse_args()
     torch.manual_seed(args.seed)
     rng = np.random.default_rng(args.seed)
 
-    files = sorted(glob.glob(os.path.join(SRC, "SN*.npz")))
+    files = sorted(glob.glob(os.path.join(args.src, "*.npz")))
     held = set(rng.permutation(len(files))[:max(1, len(files) // 10)].tolist())
     Xs, ys, is_val = [], [], []
     for i, f in enumerate(files):
@@ -116,10 +123,10 @@ def main():
 
     os.makedirs(OUT, exist_ok=True)
     torch.save({k: v.cpu() for k, v in enc.state_dict().items()},
-               os.path.join(OUT, "psg_encoder.pt"))
+               os.path.join(OUT, args.name + ".pt"))
     torch.save({k: v.cpu() for k, v in head.state_dict().items()},
-               os.path.join(OUT, "psg_encoder_head.pt"))
-    print("wrote", os.path.join(OUT, "psg_encoder.pt"))
+               os.path.join(OUT, args.name + "_head.pt"))
+    print("wrote", os.path.join(OUT, args.name + ".pt"))
 
 
 if __name__ == "__main__":
