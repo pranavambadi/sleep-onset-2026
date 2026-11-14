@@ -1,6 +1,11 @@
 # Nocturne: method description (Track 03, Sleep Onset)
 
-Draft of Nov 13, 2026. Commit tag: `sealed-2`.
+Draft of Nov 14, 2026. Sealed score 37.16 (submitted Nov 13).
+
+Code: tag `sealed-2` is the exact code and configuration behind the
+submitted weights. To rebuild, use commit `ec1c3a5` or later: the rebuild
+instructions in `Track3/README.md` at the tag list 10 pretraining epochs for
+the two window encoders, where 8 were used. No code or weight differs.
 
 ## Summary
 
@@ -64,9 +69,15 @@ windows, clipped to +/-5, and missing values are set to 0.
   trained with an absolute-error loss whose per-window weights make it equal
   to W-bMAE on the training set. The encoders start from pretrained weights
   and are fine-tuned at 0.3 x the learning rate.
-- **Auxiliary head.** All five members have a second output trained to say
-  "already asleep" on the 300 s after onset that the public recordings
-  contain. This head and those windows are used in training only.
+- **Auxiliary head.** Every public recording file continues for 300 s after
+  its `n2_onset` marker (60 windows per night; the official stream stops at
+  onset). `Track3/build_full_table.py` reads the public files directly and
+  keeps those windows for training. All five members have a second output
+  trained to say whether a window lies after the onset marker. Those windows
+  have zero weight in the time-to-onset loss, and neither they nor the
+  second output are used at inference. Recording length is never an input.
+  In cross-validation this auxiliary task improves the main feature GRU
+  from 40.4 to 39.1.
 - **Ensemble.** Each member is the mean of 3 seeds (0, 1, 2). The final
   prediction is the unweighted mean of the five members, clipped to
   [0, 600] s.
@@ -105,10 +116,14 @@ Hardware: one desktop PC (Intel i9-14900KF, one NVIDIA RTX 3080 10 GB).
 
 | Step | Measured or estimated |
 | --- | --- |
-| Final training of the five members, 3 seeds each | 11 min (measured) |
-| Pretraining the two window encoders, 8 epochs each | TO CONFIRM: not timed; minutes each on one GPU |
-| Converting the external corpora and building the Muse feature tables | TO CONFIRM: not timed; CPU only |
-| Inference | 14 ms per window on one CPU thread (measured); no GPU needed |
+| Pretraining the HMC window encoder, 8 epochs | 80 s (measured, GPU) |
+| Pretraining the BOAS window encoder, 8 epochs | 59 s (measured, GPU) |
+| Muse feature tables and raw-window cache, 540 nights | 84 s (measured, 12 CPU processes) |
+| Final training of the five members, 3 seeds each | 11 min (measured, GPU + 3 CPU processes) |
+| Converting HMC and BOAS to 5-s windows; the stage-probability columns (`pretrain_psg_seq.py`) | not timed; CPU-bound file conversion and a few minutes of GPU |
+| Inference on Codabench | 1960 s for the sealed set (14 ms per window locally on one CPU thread; no GPU needed) |
+
+In total well under one GPU-hour.
 
 Model size: 29.6 MB of weights in total.
 
@@ -123,4 +138,5 @@ The three feature GRUs train on one CPU thread and reproduce exactly. The two
 CNN members train on a GPU and their cross-validation score varies by about
 0.5 s per member between runs with the same seeds. The HMC encoder was
 pretrained on an Apple GPU, so retraining it on other hardware gives close
-but not identical weights.
+but not identical weights: a rerun on the RTX 3080 reached the same held-out
+staging accuracy (HMC 0.71, kappa 0.62; BOAS 0.79, kappa 0.66).
