@@ -120,7 +120,9 @@ Hardware: one desktop PC (Intel i9-14900KF, one NVIDIA RTX 3080 10 GB).
 | Pretraining the BOAS window encoder, 8 epochs | 59 s (measured, GPU) |
 | Muse feature tables and raw-window cache, 540 nights | 84 s (measured, 12 CPU processes) |
 | Final training of the five members, 3 seeds each | 11 min (measured, GPU + 3 CPU processes) |
-| Converting HMC and BOAS to 5-s windows; the stage-probability columns (`pretrain_psg_seq.py`) | not timed; CPU-bound file conversion and a few minutes of GPU |
+| Converting HMC to 5-s windows | about 20 s (measured on a MacBook, CPU) |
+| Converting BOAS to 5-s windows | about 50 s (measured on a MacBook, CPU) |
+| Stage-probability columns (`pretrain_psg_seq.py`) | not timed; a few minutes of GPU |
 | Inference on Codabench | 1960 s for the sealed set (14 ms per window locally on one CPU thread; no GPU needed) |
 
 In total well under one GPU-hour.
