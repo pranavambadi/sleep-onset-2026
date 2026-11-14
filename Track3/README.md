@@ -39,8 +39,8 @@ python Track3/prep_hmc.py
 python Track3/prep_boas.py
 
 # 2. Window encoders pretrained on sleep stages (seed 0)
-python Track3/pretrain_psg.py
-python Track3/pretrain_psg.py --src tracks/sleep_onset/data/external/boas_npz --name boas_encoder
+python Track3/pretrain_psg.py --epochs 8
+python Track3/pretrain_psg.py --epochs 8 --src tracks/sleep_onset/data/external/boas_npz --name boas_encoder
 
 # 3. Muse tables: causal features for every window, raw windows, stage columns
 python Track3/build_full_table.py --raw
