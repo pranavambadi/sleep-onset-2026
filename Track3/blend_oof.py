@@ -62,6 +62,8 @@ MEMBERS = {
     "dist256g25": [f"h=256,do=0.35,tgt=dist,{C},gam=0.25__full"],
     "dist256g50": [f"h=256,do=0.35,tgt=dist,{C},gam=0.5__full"],
     "dist256sp": [f"h=256,do=0.35,tgt=dist,{C},sp=1__full"],
+    "dist256wide": [f"h=256,do=0.35,tgt=dist,{C},wide=1__full"],
+    "dist256tw": [f"h=256,do=0.35,tgt=dist,{C},tw=0.22,twm=all__full"],
     # CNNs with the signal scaled by the night's amplitude so far (B.5)
     "cnn_hmc_raw": ["b5_hmc_raw"],
     "cnn_hmc_raw6": ["b5_hmc_raw", "b5_hmc_raw_s3"],

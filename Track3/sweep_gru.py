@@ -44,6 +44,7 @@ Config keys (defaults = the Lullaby solver):
 """
 
 import argparse
+import copy
 import os
 import time
 from concurrent.futures import ProcessPoolExecutor, as_completed
@@ -59,13 +60,15 @@ from physio_gbm import (BIN_EDGES, CAP_S, feature_names,  # noqa: E402
 
 DEFAULTS = dict(h=64, L=1, do=0.2, wd=1e-2, ep=20, lr=2e-3, inp="now",
                 tgt="lin", frac=1.0, cols="", aux=0.0, nz=0.0, nzm="drop",
-                gam=0.0, sp=0)
+                gam=0.0, sp=0, tw=0.0, twm="far", wide=0, lam=1.0)
 ORD_STEP = 5.0
 ORD_THR = np.arange(ORD_STEP / 2, CAP_S, ORD_STEP, dtype=np.float32)  # 120
 LOG_CAP = float(np.log1p(CAP_S))
 
 N_DIST = 121                 # remaining time 0, 5, ..., 595 s and ">= 600"
 N_POST = 60                  # sp=1: 5, 10, ..., 300 s AFTER onset (training)
+N_WIDE = 301                 # wide=1: remaining time 0, 5, ..., 1500 s
+TD_WARMUP, TD_DECAY = 5, 0.97    # lam < 1: epochs on hard labels; target EMA
 
 
 def dist_decision(prob, elapsed, power=1.0, excess=150.0):
@@ -77,9 +80,11 @@ def dist_decision(prob, elapsed, power=1.0, excess=150.0):
     bin weight / (windows in the bin * sum of non-empty bin weights). The
     minimiser of a weighted absolute error is the weighted median.
     """
-    r = ORD_STEP * torch.arange(N_DIST, dtype=prob.dtype, device=prob.device)
+    n_cls = prob.shape[-1]           # 121, or 301 (wide: exact up to 1500 s)
+    r = ORD_STEP * torch.arange(n_cls, dtype=prob.dtype, device=prob.device)
     T = elapsed.unsqueeze(-1) + r
-    T[..., -1] += excess                             # ">= 600": typical excess
+    if n_cls == N_DIST:
+        T[..., -1] += excess                         # ">= 600": typical excess
     n = T / ORD_STEP                                 # windows before onset
     cnt = torch.stack([n.clamp(max=8.0), (n - 8).clamp(0, 10),
                        (n - 18).clamp(0, 42), (n - 60).clamp(min=0)], -1)
@@ -94,7 +99,7 @@ def dist_decision(prob, elapsed, power=1.0, excess=150.0):
     v = prob * cost
     c = v.cumsum(-1)
     k = (c >= 0.5 * c[..., -1:]).to(torch.int64).argmax(-1)
-    return ORD_STEP * k.to(prob.dtype)
+    return (ORD_STEP * k.to(prob.dtype)).clamp(max=CAP_S)
 
 
 GRIDS = {
@@ -152,11 +157,12 @@ class Net(nn.Module):
         h, do = cfg["h"], cfg["do"]
         self.tgt = cfg["tgt"]
         self.gam, self.sp = cfg.get("gam", 0.0), cfg.get("sp", 0)
+        self.nm = N_WIDE if cfg.get("wide", 0) else N_DIST   # classes r >= 0
         self.inp = nn.Sequential(nn.Dropout(do), nn.Linear(n_in, h), nn.GELU())
         self.gru = nn.GRU(h, h, num_layers=cfg["L"], batch_first=True,
                           dropout=do if cfg["L"] > 1 else 0.0)
         n_out = {"ord": len(ORD_THR),
-                 "dist": N_DIST + N_POST * self.sp}.get(self.tgt, 1)
+                 "dist": self.nm + N_POST * self.sp}.get(self.tgt, 1)
         self.head = nn.Sequential(nn.Dropout(do), nn.Linear(h, n_out))
         self.aux = nn.Linear(h, 1) if cfg["aux"] > 0 else None
 
@@ -165,21 +171,25 @@ class Net(nn.Module):
         z = self.head(out)                          # raw outputs (B, T, n_out)
         return (z, self.aux(out).squeeze(-1)) if with_aux else z
 
-    def loss(self, z, y, w, q=None):
+    def loss(self, z, y, w, q=None, g=None):
+        """g: soft targets (B, T, classes) for tgt=dist (lam < 1)."""
         if self.tgt == "lin":
             e = (CAP_S * torch.sigmoid(z.squeeze(-1)) - y).abs()
         elif self.tgt == "log":
             e = (LOG_CAP * torch.sigmoid(z.squeeze(-1)) - torch.log1p(y)).abs()
             e = e * 100.0                           # comparable loss scale
         elif self.tgt == "dist":
-            lab = torch.clamp(torch.round(y / ORD_STEP), 0, N_DIST - 1)
+            lab = torch.clamp(torch.round(y / ORD_STEP), 0, self.nm - 1)
             if self.sp:          # post-onset rows carry -(seconds since onset)
                 since = torch.clamp(torch.ceil(-y / ORD_STEP) - 1, 0,
                                     N_POST - 1)
-                lab = torch.where(y < 0, N_DIST + since, lab)
-            e = nn.functional.cross_entropy(z.flatten(0, 1),
-                                            lab.long().flatten(),
-                                            reduction="none").view_as(y) * 20.0
+                lab = torch.where(y < 0, self.nm + since, lab)
+            if g is not None:
+                e = -(g * torch.log_softmax(z, -1)).sum(-1) * 20.0
+            else:
+                e = nn.functional.cross_entropy(
+                    z.flatten(0, 1), lab.long().flatten(),
+                    reduction="none").view_as(y) * 20.0
             if self.gam > 0:     # metric weight ** gam here, the rest in the
                 w = torch.where(w > 0, w.clamp(min=1e-8) ** self.gam,  # decision
                                 torch.zeros_like(w))
@@ -196,13 +206,61 @@ class Net(nn.Module):
 
     def seconds(self, z, elapsed=None):
         if self.tgt == "dist":   # the stream stops at onset: condition on r >= 0
-            return dist_decision(torch.softmax(z[..., :N_DIST], -1), elapsed,
+            return dist_decision(torch.softmax(z[..., :self.nm], -1), elapsed,
                                  1.0 - self.gam)
         if self.tgt == "lin":
             return CAP_S * torch.sigmoid(z.squeeze(-1))
         if self.tgt == "log":
             return torch.expm1(LOG_CAP * torch.sigmoid(z.squeeze(-1)))
         return ORD_STEP * (z > 0).float().sum(-1)   # median of the ordinal CDF
+
+
+def warp_night(s, y, asleep, rng, tw, mode):
+    """tw > 0: stretch or shorten one training night by exp(U(-tw, tw)).
+
+    mode "far" resamples only the windows more than 300 s before onset (the
+    last 5 min keep their own time course); "all" every pre-onset window.
+    Windows are repeated or skipped. Returns the row indices, the targets
+    and the elapsed-time inputs of the new, longer or shorter night.
+    """
+    ys = y[s]
+    pre = np.ones(len(s), bool) if asleep is None else asleep[s] == 0
+    n_pre = int(pre.sum())
+    k = int((pre & (ys >= 300.0)).sum()) if mode == "far" else n_pre
+    k2 = max(1, int(round(k * np.exp(rng.uniform(-tw, tw)))))
+    if k < 2 or not 12 <= n_pre + k2 - k <= 300:     # onset stays 60-1500 s
+        k2 = k
+    idx = np.concatenate([s[np.floor(np.linspace(0, max(k - 1, 0), k2))
+                            .astype(int)] if k else s[:0], s[k:]])
+    yn = y[idx].copy()
+    if k:
+        base = ys[k] if k < n_pre else ys[k - 1] - 5.0
+        yn[:k2] = np.clip(base + 5.0 * (k2 - np.arange(k2)), 0, CAP_S)
+    e = 5.0 * np.arange(1, len(idx) + 1)
+    t = np.stack([np.log1p(e / 60.0) / 3.0, e / 1500.0], 1)
+    return idx, yn.astype(np.float32), t.astype(np.float32)
+
+
+def td_targets(pbar, lab, n_pre, lam):
+    """lam < 1: lambda-return targets, built backwards over each night.
+
+    pbar (B, T, C): the target network's P(remaining time) at every window.
+    The last pre-onset window keeps its label; before it, the target is the
+    next window's (lam * target + (1 - lam) * prediction) moved one class
+    later, since 5 s more remain. lam = 1 gives back the one-hot labels.
+    """
+    B, T, C = pbar.shape
+    G = torch.zeros_like(pbar)
+    onehot = nn.functional.one_hot(lab.long(), C).to(pbar.dtype)
+    for t in range(T - 1, -1, -1):
+        last = (n_pre - 1 == t).unsqueeze(-1)
+        G[:, t] = torch.where(last, onehot[:, t], G[:, t])
+        if t + 1 < T:
+            boot = (1 - lam) * pbar[:, t + 1] + lam * G[:, t + 1]
+            sh = torch.cat([torch.zeros(B, 1), boot[:, :-1]], 1)
+            sh[:, -1] += boot[:, -1]
+            G[:, t] = torch.where((t < n_pre - 1).unsqueeze(-1), sh, G[:, t])
+    return G
 
 
 def train_predict(inp, y, w, tr_seqs, te_seqs, cfg, seed, asleep=None,
@@ -215,26 +273,51 @@ def train_predict(inp, y, w, tr_seqs, te_seqs, cfg, seed, asleep=None,
     opt = torch.optim.AdamW(model.parameters(), lr=cfg["lr"],
                             weight_decay=cfg["wd"])
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=cfg["ep"])
-    for _ in range(cfg["ep"]):
+    tw, lam = cfg.get("tw", 0.0), cfg.get("lam", 1.0)
+    wrng = np.random.default_rng(seed + 1000)        # warps only
+    target = copy.deepcopy(model).eval() if lam < 1 else None
+    for ep in range(cfg["ep"]):
         model.train()
         order = rng.permutation(len(tr_seqs))
         for b in range(0, len(order), 32):
             chunk = [tr_seqs[i] for i in order[b:b + 32]]
+            if tw > 0:
+                warped = [warp_night(q, y, asleep, wrng, tw, cfg["twm"])
+                          for q in chunk]
+                chunk = [v[0] for v in warped]
             if cfg["aux"] > 0:
                 x, yt, wt, at, rt = _pad(chunk, [inp, y, w, asleep, real],
                                          "cpu")
+            else:
+                x, yt, wt = _pad(chunk, [inp, y, w], "cpu")
+                at = rt = None
+            if tw > 0:
+                for i, (_, yn, tn) in enumerate(warped):
+                    yt[i, :len(yn)] = torch.from_numpy(yn)
+                    x[i, :len(tn), -2:] = torch.from_numpy(tn)
+            g = None
+            if target is not None and ep >= TD_WARMUP:
+                with torch.no_grad():
+                    pbar = torch.softmax(target(x)[..., :model.nm], -1)
+                    lab = torch.clamp(torch.round(yt / ORD_STEP), 0,
+                                      model.nm - 1)
+                    g = td_targets(pbar, lab, (wt > 0).sum(1), lam)
+            if cfg["aux"] > 0:
                 z, a = model(x, with_aux=True)
                 bce = nn.functional.binary_cross_entropy_with_logits(
                     a, at, reduction="none")
-                loss = (model.loss(z, yt, wt, rt)
+                loss = (model.loss(z, yt, wt, rt, g)
                         + cfg["aux"] * 100.0 * (rt * bce).sum() / rt.sum())
             else:
-                x, yt, wt = _pad(chunk, [inp, y, w], "cpu")
-                loss = model.loss(model(x), yt, wt)
+                loss = model.loss(model(x), yt, wt, g=g)
             opt.zero_grad()
             loss.backward()
             nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
+            if target is not None:
+                with torch.no_grad():
+                    for pt, pm in zip(target.parameters(), model.parameters()):
+                        pt.mul_(TD_DECAY).add_(pm, alpha=1 - TD_DECAY)
         sched.step()
     model.eval()
     if keep is not None:
@@ -317,17 +400,23 @@ def night_noise(X, rec, nights):
     return parts.argsort(0).argsort(0).mean(1)
 
 
-def signed_targets(y, elapsed, rec, post):
-    """sp=1: post-onset rows get -(seconds since onset), from the night's own
-    onset time (window end + remaining time of its pre-onset rows)."""
-    y = y.copy()
+def night_targets(y, elapsed, rec, post, signed, wide):
+    """Training targets from the night's own onset time T (window end +
+    remaining time of its pre-onset rows). signed (sp=1): post-onset rows get
+    -(seconds since onset). wide: pre-onset rows get the remaining time
+    without the 600-s cap."""
+    out = y.copy()
     for r in np.unique(rec):
         m = rec == r
         k = m & ~post & (y < CAP_S)
         T = float(np.median(y[k] + elapsed[k]))
-        j = m & post
-        y[j] = -np.maximum(elapsed[j] - T, 1e-3)
-    return y
+        if signed:
+            j = m & post
+            out[j] = -np.maximum(elapsed[j] - T, 1e-3)
+        if wide:
+            j = m & ~post
+            out[j] = np.maximum(T - elapsed[j], 0.0)
+    return out
 
 
 def job(args):
@@ -363,15 +452,19 @@ def job(args):
     pre = tr if post is None else tr[~post[tr]]
     w[pre] = metric_weights(y[pre], rec[pre])    # post rows: no regression
     y32 = y.astype(np.float32)
-    if cfg["sp"]:
+    if cfg["sp"] or cfg["wide"]:
         assert cfg["tgt"] == "dist" and cfg["gam"] == 0 and post is not None
-        y32 = signed_targets(y32, X[:, 0].astype(np.float32), rec, post)
+        assert not (cfg["tw"] and cfg["wide"]) and not (cfg["sp"] and
+                                                        cfg["lam"] < 1)
+        y32 = night_targets(y32, X[:, 0].astype(np.float32), rec, post,
+                            cfg["sp"], cfg["wide"])
     asleep = None if post is None else post.astype(np.float32)
     tr_seqs, te_seqs = sequences(tr, rec, onset), sequences(te, rec, onset)
     preds, probs = [], []
     for s in range(n_seeds):
         q = (np.zeros((len(y), N_DIST), np.float16)
-             if save_prob and cfg["tgt"] == "dist" else None)
+             if save_prob and cfg["tgt"] == "dist" and not cfg["wide"]
+             else None)
         preds.append(train_predict(inp, y32, w, tr_seqs, te_seqs, cfg, s,
                                    asleep, real, prob=q)[te])
         if q is not None:
