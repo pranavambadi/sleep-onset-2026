@@ -58,6 +58,10 @@ MEMBERS = {
     "cnn_joint_left": ["cnn_joint_left"],
     "dist256boas": [f"h=256,do=0.35,tgt=dist,{C.replace('psg_p', 'psg_p+boas_p')}__full"],
     "prefix": ["prefix_h64_ep20_k12"],
+    # review items (Nov 14): metric weight split, signed post-onset target
+    "dist256g25": [f"h=256,do=0.35,tgt=dist,{C},gam=0.25__full"],
+    "dist256g50": [f"h=256,do=0.35,tgt=dist,{C},gam=0.5__full"],
+    "dist256sp": [f"h=256,do=0.35,tgt=dist,{C},sp=1__full"],
     # CNNs with the signal scaled by the night's amplitude so far (B.5)
     "cnn_hmc_raw": ["b5_hmc_raw"],
     "cnn_hmc_raw6": ["b5_hmc_raw", "b5_hmc_raw_s3"],

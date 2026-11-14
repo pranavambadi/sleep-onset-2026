@@ -58,15 +58,17 @@ from physio_gbm import (BIN_EDGES, CAP_S, feature_names,  # noqa: E402
                         metric_weights)
 
 DEFAULTS = dict(h=64, L=1, do=0.2, wd=1e-2, ep=20, lr=2e-3, inp="now",
-                tgt="lin", frac=1.0, cols="", aux=0.0, nz=0.0, nzm="drop")
+                tgt="lin", frac=1.0, cols="", aux=0.0, nz=0.0, nzm="drop",
+                gam=0.0, sp=0)
 ORD_STEP = 5.0
 ORD_THR = np.arange(ORD_STEP / 2, CAP_S, ORD_STEP, dtype=np.float32)  # 120
 LOG_CAP = float(np.log1p(CAP_S))
 
 N_DIST = 121                 # remaining time 0, 5, ..., 595 s and ">= 600"
+N_POST = 60                  # sp=1: 5, 10, ..., 300 s AFTER onset (training)
 
 
-def dist_decision(prob, elapsed):
+def dist_decision(prob, elapsed, power=1.0, excess=150.0):
     """Prediction minimising the expected W-bMAE under P(remaining time).
 
     prob (..., 121), elapsed (...) seconds. If the remaining time is r, the
@@ -77,7 +79,7 @@ def dist_decision(prob, elapsed):
     """
     r = ORD_STEP * torch.arange(N_DIST, dtype=prob.dtype, device=prob.device)
     T = elapsed.unsqueeze(-1) + r
-    T[..., -1] += 150.0                              # ">= 600": typical excess
+    T[..., -1] += excess                             # ">= 600": typical excess
     n = T / ORD_STEP                                 # windows before onset
     cnt = torch.stack([n.clamp(max=8.0), (n - 8).clamp(0, 10),
                        (n - 18).clamp(0, 42), (n - 60).clamp(min=0)], -1)
@@ -87,6 +89,8 @@ def dist_decision(prob, elapsed):
     b = b.expand(T.shape).unsqueeze(-1)
     cost = bw[b.squeeze(-1)] / (cnt.gather(-1, b).squeeze(-1).clamp(min=1.0)
                                 * tot)
+    if power != 1.0:                 # gam: part of the weight is in the loss
+        cost = cost ** power
     v = prob * cost
     c = v.cumsum(-1)
     k = (c >= 0.5 * c[..., -1:]).to(torch.int64).argmax(-1)
@@ -147,10 +151,12 @@ class Net(nn.Module):
         super().__init__()
         h, do = cfg["h"], cfg["do"]
         self.tgt = cfg["tgt"]
+        self.gam, self.sp = cfg.get("gam", 0.0), cfg.get("sp", 0)
         self.inp = nn.Sequential(nn.Dropout(do), nn.Linear(n_in, h), nn.GELU())
         self.gru = nn.GRU(h, h, num_layers=cfg["L"], batch_first=True,
                           dropout=do if cfg["L"] > 1 else 0.0)
-        n_out = {"ord": len(ORD_THR), "dist": N_DIST}.get(self.tgt, 1)
+        n_out = {"ord": len(ORD_THR),
+                 "dist": N_DIST + N_POST * self.sp}.get(self.tgt, 1)
         self.head = nn.Sequential(nn.Dropout(do), nn.Linear(h, n_out))
         self.aux = nn.Linear(h, 1) if cfg["aux"] > 0 else None
 
@@ -166,10 +172,19 @@ class Net(nn.Module):
             e = (LOG_CAP * torch.sigmoid(z.squeeze(-1)) - torch.log1p(y)).abs()
             e = e * 100.0                           # comparable loss scale
         elif self.tgt == "dist":
-            lab = torch.clamp(torch.round(y / ORD_STEP), 0, N_DIST - 1).long()
-            e = nn.functional.cross_entropy(z.flatten(0, 1), lab.flatten(),
+            lab = torch.clamp(torch.round(y / ORD_STEP), 0, N_DIST - 1)
+            if self.sp:          # post-onset rows carry -(seconds since onset)
+                since = torch.clamp(torch.ceil(-y / ORD_STEP) - 1, 0,
+                                    N_POST - 1)
+                lab = torch.where(y < 0, N_DIST + since, lab)
+            e = nn.functional.cross_entropy(z.flatten(0, 1),
+                                            lab.long().flatten(),
                                             reduction="none").view_as(y) * 20.0
-            w = (w > 0).float()                     # every window counts once
+            if self.gam > 0:     # metric weight ** gam here, the rest in the
+                w = torch.where(w > 0, w.clamp(min=1e-8) ** self.gam,  # decision
+                                torch.zeros_like(w))
+            else:                # every window counts once
+                w = ((w > 0) | (y < 0)).float()
         else:
             thr = torch.as_tensor(ORD_THR, device=y.device)
             lab = (y.unsqueeze(-1) > thr).float()
@@ -180,8 +195,9 @@ class Net(nn.Module):
         return (w * e).sum() / w.sum()
 
     def seconds(self, z, elapsed=None):
-        if self.tgt == "dist":
-            return dist_decision(torch.softmax(z, -1), elapsed)
+        if self.tgt == "dist":   # the stream stops at onset: condition on r >= 0
+            return dist_decision(torch.softmax(z[..., :N_DIST], -1), elapsed,
+                                 1.0 - self.gam)
         if self.tgt == "lin":
             return CAP_S * torch.sigmoid(z.squeeze(-1))
         if self.tgt == "log":
@@ -190,8 +206,9 @@ class Net(nn.Module):
 
 
 def train_predict(inp, y, w, tr_seqs, te_seqs, cfg, seed, asleep=None,
-                  real=None, keep=None):
-    """keep: a list that receives the trained state_dict (train_final.py)."""
+                  real=None, keep=None, prob=None):
+    """keep: a list that receives the trained state_dict (train_final.py).
+    prob: (len(y), N_DIST) float16 array filled with the test rows' P(r)."""
     torch.manual_seed(seed)
     rng = np.random.default_rng(seed)
     model = Net(inp.shape[1], cfg)
@@ -228,9 +245,14 @@ def train_predict(inp, y, w, tr_seqs, te_seqs, cfg, seed, asleep=None,
         for b in range(0, len(te_seqs), 64):
             chunk = te_seqs[b:b + 64]
             (x,) = _pad(chunk, [inp], "cpu")
-            p = model.seconds(model(x), x[..., -1] * 1500.0).numpy()
+            z = model(x)
+            p = model.seconds(z, x[..., -1] * 1500.0).numpy()
+            if prob is not None:
+                q = torch.softmax(z[..., :N_DIST], -1).numpy()
             for i, s in enumerate(chunk):
                 pred[s] = p[i, :len(s)]
+                if prob is not None:
+                    prob[s] = q[i, :len(s)]
     return pred
 
 
@@ -295,14 +317,27 @@ def night_noise(X, rec, nights):
     return parts.argsort(0).argsort(0).mean(1)
 
 
+def signed_targets(y, elapsed, rec, post):
+    """sp=1: post-onset rows get -(seconds since onset), from the night's own
+    onset time (window end + remaining time of its pre-onset rows)."""
+    y = y.copy()
+    for r in np.unique(rec):
+        m = rec == r
+        k = m & ~post & (y < CAP_S)
+        T = float(np.median(y[k] + elapsed[k]))
+        j = m & post
+        y[j] = -np.maximum(elapsed[j] - T, 1e-3)
+    return y
+
+
 def job(args):
-    table, cfg, split, n_seeds, rows = args
+    table, cfg, split, n_seeds, rows, save_prob = args
     torch.set_num_threads(1)
     X, y, rec, sub, onset, names, post = _load(table, rows)
     tr, te = _splits(table, sub, rec, split)
     if post is not None:                 # full table: never TEST on post rows
         te = te[~post[te]]
-        if cfg["aux"] <= 0:
+        if cfg["aux"] <= 0 and not cfg["sp"]:
             tr = tr[~post[tr]]
     if cfg["frac"] < 1.0:                # drop whole sleepers from training
         subs = np.unique(sub[tr])
@@ -328,12 +363,20 @@ def job(args):
     pre = tr if post is None else tr[~post[tr]]
     w[pre] = metric_weights(y[pre], rec[pre])    # post rows: no regression
     y32 = y.astype(np.float32)
+    if cfg["sp"]:
+        assert cfg["tgt"] == "dist" and cfg["gam"] == 0 and post is not None
+        y32 = signed_targets(y32, X[:, 0].astype(np.float32), rec, post)
     asleep = None if post is None else post.astype(np.float32)
     tr_seqs, te_seqs = sequences(tr, rec, onset), sequences(te, rec, onset)
-    preds = np.stack([train_predict(inp, y32, w, tr_seqs, te_seqs, cfg, s,
-                                    asleep, real)[te]
-                      for s in range(n_seeds)])
-    return split, te, preds                          # (n_seeds, len(te))
+    preds, probs = [], []
+    for s in range(n_seeds):
+        q = (np.zeros((len(y), N_DIST), np.float16)
+             if save_prob and cfg["tgt"] == "dist" else None)
+        preds.append(train_predict(inp, y32, w, tr_seqs, te_seqs, cfg, s,
+                                   asleep, real, prob=q)[te])
+        if q is not None:
+            probs.append(q[te])
+    return split, te, np.stack(preds), (np.stack(probs) if probs else None)
 
 
 # ---------------------------------------------------------------------------
@@ -370,6 +413,9 @@ def main():
     ap.add_argument("--seeds", type=int, default=3)
     ap.add_argument("--workers", type=int, default=max(1, os.cpu_count() - 1))
     ap.add_argument("--out", default="tracks/sleep_onset/outputs/sweeps")
+    ap.add_argument("--save-prob", action="store_true",
+                    help="tgt=dist: also save the out-of-fold distributions "
+                         "(float16) as <name>__prob.npz, for blend_dist.py")
     args = ap.parse_args()
     spec = args.configs if args.configs is not None else GRIDS[args.grid or "epochs"]
     cfgs = [parse_config(s) for s in spec.split(";")]
@@ -388,7 +434,7 @@ def main():
     t0 = time.time()
 
     splits = list(range(5)) + ["seen"]
-    jobs = [(args.table, c, s, args.seeds, args.rows)
+    jobs = [(args.table, c, s, args.seeds, args.rows, args.save_prob)
             for c in cfgs for s in splits]
     with ProcessPoolExecutor(args.workers) as ex:
         futs = [ex.submit(job, j) for j in jobs]
@@ -404,11 +450,16 @@ def main():
     print("\n" + hdr)
     for i, cfg in enumerate(cfgs):
         un = np.zeros((args.seeds, len(y)), np.float32)
-        for split, te, preds in results[i * 6:(i + 1) * 6]:
+        keep_prob = results[i * 6][3] is not None
+        if keep_prob:
+            unq = np.zeros((args.seeds, len(y), N_DIST), np.float16)
+        for split, te, preds, probs in results[i * 6:(i + 1) * 6]:
             if split == "seen":
-                sn = preds
+                sn, snq = preds, probs
             else:
                 un[:, te] = preds
+                if keep_prob:
+                    unq[:, te] = probs
         yp, rp, unp = y[pre], rec[pre], un[:, pre]
         pos = np.cumsum(pre) - 1                 # row -> index among pre rows
         u, s, f = score(yp, rp, unp.mean(0), pos[seen_te], sn.mean(0))
@@ -429,6 +480,9 @@ def main():
             tag = "__phase"
         np.savez_compressed(os.path.join(args.out, f"{name}{tag}.npz"),
                             unseen=un[:, pre], seen=sn, seen_te=pos[seen_te])
+        if keep_prob:
+            np.savez(os.path.join(args.out, f"{name}{tag}__prob.npz"),
+                     unseen=unq[:, pre], seen=snq, seen_te=pos[seen_te])
     print(f"\n({time.time() - t0:.0f} s) W-bMAE seconds, lower is better. "
           "FINAL uses the seed-averaged prediction; '1-seed' is the mean "
           "+/- sd of single-seed FINALs.")
