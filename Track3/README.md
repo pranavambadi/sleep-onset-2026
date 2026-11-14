@@ -1,84 +1,112 @@
-# Track 03 starter: physiology features + gradient boosting
+# Track 3 (Sleep Onset): tools and how to rebuild the candidate
 
-A complete, uploadable starting point for the Sleep Onset track. It follows
-the official submission contract (`Solver` class, streamed one-window
-inference, `reset_state()` between recordings) and has been run through the
-competition's own benchopt harness and streaming evaluator.
+Run everything from the repo root. Results and commands for every experiment
+are in `docs/CHANGELOG.md`; the current state is in `docs/RESEARCH_PLAN.md`.
 
-| File | What it is |
-|---|---|
-| `submission.py` | The model. Features, context tracker, training, and the `Solver` Codabench loads. This plus `weights.joblib` is your ZIP. |
-| `validate.py` | Local cross-validation that mimics sealed scoring: unseen-sleeper score, seen-sleeper score, and their average. Compares model variants so you can see where the signal comes from. |
-| `smoke_test.py` | End-to-end check on synthetic "falling asleep" data. Runs in under a minute, no download needed. |
+## The candidate: Nocturne
 
-## The model in brief
+A blend of five members, each the mean of 3 seeds, output = plain mean:
 
-1. **Per-window features** (stateless, ~40 numbers). Band powers (delta, theta, alpha, sigma, beta, 30-45 Hz muscle), relative powers, spectral entropy, 95% edge frequency, theta/alpha and slow/fast ratios, line length. Each is averaged over the valid channels of a pair (posterior TP9/TP10, frontal AF7/AF8), so a dropped channel weakens the pair instead of breaking it. Plus eye-movement proxies (horizontal AF7-AF8 difference, frontal blink/large-deflection rate) and a valid-channel count.
-2. **Context tracker** (causal memory). Elapsed time; running averages over 30 s, 2 min and 10 min; each feature's change relative to the first 3 minutes of the same night (a within-recording baseline, the ML equivalent of baseline-correcting each subject); and a short-vs-long trend. The same code runs at training and inference, so there is no train/test mismatch.
-3. **Regressor.** scikit-learn `HistGradientBoostingRegressor` with absolute-error loss and per-window weights chosen so the training loss **equals W-bMAE** (bins 10/5/3/1, recordings weighted equally). It handles missing values (NaN) natively, which is how dropout is represented.
+| Member | Inputs | Model |
+| --- | --- | --- |
+| dist256, dist256L2, dist384 | window features, event features, HMC stage log-probabilities, elapsed time | GRU (hidden 256; 256 with 2 layers; 384) with a distribution over the remaining time and a metric-optimal decision |
+| cnn_hmc | raw [AF8-TP9, AF7-TP10], elapsed time | CNN encoder pretrained on HMC + GRU |
+| cnn_boas | raw [AF7-TP9, AF8-TP9], elapsed time | CNN encoder pretrained on BOAS + GRU |
 
-Only numpy, scipy and scikit-learn are used. All ship in the Codabench image, which installs nothing at evaluation time.
+Local cross-validation, sleeper-grouped: 38.1 (unseen 38.8, seen 37.5).
 
-## Steps
+Files:
 
-Run everything from the root of a clone of
-`https://github.com/neural-interfaces26/2026-competition`.
+| File | Role |
+| --- | --- |
+| `tracks/sleep_onset/solvers/nocturne.py` | The solver: all inference code, self-contained. Becomes `submission.py` |
+| `Track3/train_final.py` | Trains the five members on all 540 public nights (configs, seeds, epochs fixed in the file) |
+| `Track3/package_final.py` | Gathers the members into `weights.pt` and checks the packaged solver |
+
+External data (declare both in the method description): HMC sleep staging
+database (CC BY 4.0) and BOAS, NEMAR on005555 (CC0). Both are used only to
+pretrain window encoders on sleep stages; no external onset stream is used.
+
+## Rebuild from scratch
 
 ```bash
-# 0. One-time setup
+# 0. Environment and the Muse data
 benchopt install tracks/sleep_onset --config tracks/sleep_onset/training.yml -y
-benchopt prepare tracks/sleep_onset --config tracks/sleep_onset/training.yml   # ~1.1 GB download
+benchopt prepare tracks/sleep_onset --config tracks/sleep_onset/training.yml
 
-# 1. Check the pipeline (synthetic data, ~1 min)
-python /path/to/smoke_test.py
+# 1. External corpora -> Muse-like windows (downloads: HMC 16 GB, BOAS 13 GB)
+python Track3/prep_hmc.py
+python Track3/prep_boas.py
 
-# 2. Train on the public Muse data and export a submission folder
-cp /path/to/submission.py tracks/sleep_onset/solvers/physio_gbm.py
-benchopt run tracks/sleep_onset --config tracks/sleep_onset/training.yml -s Physio-GBM
-#    -> tracks/sleep_onset/outputs/Physio-GBM/{submission.py, weights.joblib}
-#    -> feature_table.npz in the current folder (for step 3; NOT for the ZIP)
+# 2. Window encoders pretrained on sleep stages (seed 0)
+python Track3/pretrain_psg.py
+python Track3/pretrain_psg.py --src tracks/sleep_onset/data/external/boas_npz --name boas_encoder
 
-# 3. Experiment: seen/unseen cross-validation on the cached features
-python /path/to/validate.py --table feature_table.npz --quick   # fast pass
-python /path/to/validate.py --table feature_table.npz           # full
+# 3. Muse tables: causal features for every window, raw windows, stage columns
+python Track3/build_full_table.py --raw
+python Track3/pretrain_psg_seq.py          # writes full_table_psg.npz
 
-# 4. Re-run inference-only from the exported folder, exactly as Codabench will
-D=tracks/sleep_onset/outputs/Physio-GBM
+# 4. Train the five members (3 seeds each, about 11 min with a GPU)
+python Track3/train_final.py
+
+# 5. Package: tracks/sleep_onset/outputs/Nocturne/{submission.py, weights.pt}
+python Track3/package_final.py
+
+# 6. Replay inference only, exactly as Codabench does
+D=tracks/sleep_onset/outputs/Nocturne
 COMPET_SUBMISSION_DIR=$D benchopt run tracks/sleep_onset -d Interaxon2026Muse -s $D/submission.py
 
-# 5. Package: files at the ZIP root, nothing else
-zip -j my_submission.zip $D/submission.py $D/weights.joblib
+# 7. ZIP: the two files at the root, nothing else
+zip -j nocturne.zip $D/submission.py $D/weights.pt
 ```
 
-Step 3 recomputes nothing: features are cached once in step 2. If you change
-the feature code, rerun step 2 to rebuild the cache.
+On the Windows PC: call `D:\miniconda3\envs\eegcompsleep\python.exe`, set
+`MKL_THREADING_LAYER=SEQUENTIAL` first, and run benchopt as
+`python -X utf8 -m benchopt ...`.
 
-## Before you spend a sealed submission
+Reproducibility: the GRU members train on one CPU thread and reproduce
+exactly. The CNN members train on the GPU and vary by about 0.5 s per member
+from run to run. The encoders of step 2 were first trained on an Apple GPU,
+so a rerun gives close, not identical, weights.
 
-Sealed submissions are capped at 1 per day and 5 total, and their error logs are hidden. So a crash costs you a slot and you won't see why.
+## Checks before a sealed upload
 
-- **Match the scikit-learn version.** `weights.joblib` is a pickle, and pickles can break across scikit-learn versions. The image (`tools/Dockerfile`, Python 3.12) installs scikit-learn unpinned from `requirements.txt`, so it gets whatever was current when the image was built. Train with a recent scikit-learn on Python 3.12, and confirm the exact version on Discord before your first sealed upload.
-- **Always do step 4** on the exact folder you will zip.
-- **Watch the training log.** A line saying some recordings "don't tile 0, 5, 10 s" means onsets aren't what the code expects (units or gaps), which would make the elapsed-time features wrong. It should not appear on the Muse data.
-- **Runtime is not a concern.** Inference measured about 5 ms per window, roughly 9 minutes for all 157 public hours, against the 80-minute limit.
+A crash costs a slot and the logs are hidden, so run all of these on the
+exact folder that gets zipped.
 
-## Where to take it next
+1. `python Track3/train_final.py --rows fold0` then
+   `python Track3/package_final.py --rows fold0 --check`: trains on the
+   training nights of one fold, packages them, and streams the held-out
+   nights through the packaged solver one window at a time, as the evaluator
+   does. The streamed predictions must match the table-based ones and the
+   time per window must leave room in the 80-minute limit.
+2. Step 6 above on the real package.
+3. Never upload without the owner's explicit go-ahead. Tag the commit first:
+   `git tag sealed-N && git push origin sealed-N`.
 
-`validate.py` prints an ablation table. Use it to decide what to try:
+## Tools
 
-- **If `full` barely beats `now+elapsed`**, the context features aren't helping: try longer time constants or a slope (linear trend over the last N minutes) instead of EMAs.
-- **If the unseen score is much worse than seen**, between-person differences dominate: lean harder on baseline-relative features and drop absolute power features.
-- **Feature ideas with a physiological rationale:**
-  - Spindle detection (sigma bursts 0.5–2 s long) rather than raw sigma power.
-  - K-complex-like slow transients.
-  - Alpha peak frequency and its slowing.
-  - Slow-eye-movement detection on AF7–AF8 over longer buffers (the 5-s window limits resolution below about 0.4 Hz).
-- **Model ideas:**
-  - Predict in log-time (`log1p(seconds)`) and convert back.
-  - A small GRU on top of the per-window features.
-  - Average a few seeds for stability (also helps the ±2σ reproducibility audit).
+Validation and model search:
 
-## Caveats
+- `validate.py`: seen/unseen cross-validation and ablations for the GBM
+- `validate_gru.py`, `sweep_gru.py`: feature GRU, config sweeps with seeds
+- `validate_cnn.py`: raw-signal CNN encoder + GRU
+- `blend_oof.py`: blends of saved out-of-fold predictions
+- `smoke_test.py`: synthetic end-to-end check of the GBM pipeline
 
-- Tested on synthetic data and on the competition's `Simulated` dataset through the official harness. **Not yet run on the real Muse recordings**, which I couldn't download in my workspace. The first real run is where surprises would appear.
-- Thresholds (flat < 0.5 µV, saturated > 1500 µV peak-to-peak, blink > 100 µV) are sensible defaults for raw Muse data, not tuned values. Check them against a few real recordings.
+Data preparation:
+
+- `build_full_table.py`, `event_features.py`, `build_event_table.py`,
+  `dump_raw.py`: Muse feature tables and raw-window caches
+- `prep_hmc.py`, `prep_boas.py`, `pretrain_psg.py`, `pretrain_psg_seq.py`:
+  external PSG and headband corpora, encoder pretraining, stage columns
+
+Experiments that gave no gain (kept as the record; not part of the candidate):
+
+- `build_phase_tables.py`, `build_descent_table.py`, `build_boas_table.py`,
+  `build_cardiac_table.py`, `validate_prefix.py`, `validate_retrieval.py`
+- diagnostics: `diag_ceiling.py`, `diag_errors.py`, `diag_checks.py`,
+  `diag_cardiac.py`
+
+Earlier models: `tracks/sleep_onset/solvers/physio_gbm.py` (sealed-1) and
+`physio_gru.py` (Lullaby, never submitted).
