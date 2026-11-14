@@ -58,6 +58,11 @@ MEMBERS = {
     "cnn_joint_left": ["cnn_joint_left"],
     "dist256boas": [f"h=256,do=0.35,tgt=dist,{C.replace('psg_p', 'psg_p+boas_p')}__full"],
     "prefix": ["prefix_h64_ep20_k12"],
+    # CNNs with the signal scaled by the night's amplitude so far (B.5)
+    "cnn_hmc_raw": ["b5_hmc_raw"],
+    "cnn_hmc_raw6": ["b5_hmc_raw", "b5_hmc_raw_s3"],
+    "cnn_boas_raw": ["b5_boas_raw"],
+    "cnn_hmc_emb": ["b5_hmc_emb"],
     # trajectory retrieval (validate_retrieval.py), no network
     "retr_sup": ["retr_k=4096,d=8,proj=sup"],
     "retr_pca": ["retr_k=1024"],

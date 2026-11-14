@@ -64,12 +64,14 @@ class Encoder(nn.Module):
 
 class CnnGru(nn.Module):
     def __init__(self, n_extra, hidden=64, dropout=0.2, n_chans=4,
-                 dist=False):
+                 dist=False, adapt=""):
         super().__init__()
         self.dist = dist
+        self.adapt = adapt               # causal per-night adaptation (B.5)
         self.enc = Encoder(n_chans)
+        n_emb = 128 if "emb" in adapt else 64
         self.inp = nn.Sequential(nn.Dropout(dropout),
-                                 nn.Linear(64 + n_extra, hidden), nn.GELU())
+                                 nn.Linear(n_emb + n_extra, hidden), nn.GELU())
         self.gru = nn.GRU(hidden, hidden, batch_first=True)
         self.head = nn.Sequential(nn.Dropout(dropout),
                                   nn.Linear(hidden, N_DIST if dist else 1))
@@ -78,7 +80,15 @@ class CnnGru(nn.Module):
     def forward(self, raw, extra, with_aux=False):
         """raw (B, T, C, 640), extra (B, T, n_extra) -> seconds (B, T)."""
         B, T = raw.shape[:2]
+        n = torch.arange(1, T + 1, device=raw.device).view(1, T, 1)
+        if "raw" in self.adapt:          # amplitude of the night so far -> 20 uV
+            raw = torch.nan_to_num(raw)
+            raw = raw - raw.mean(-1, keepdim=True)
+            run = torch.log(raw.std(-1) + 1.0).cumsum(1) / n
+            raw = raw * (20.0 / torch.exp(run)).unsqueeze(-1)
         e = self.enc(raw.flatten(0, 1)).view(B, T, -1)
+        if "emb" in self.adapt:          # embedding vs the night's mean so far
+            e = torch.cat([e, e - e.cumsum(1) / n], -1)
         out, _ = self.gru(self.inp(torch.cat([e, extra], -1)))
         p = self.head(out)               # dist: logits over remaining time
         if not self.dist:
@@ -145,9 +155,41 @@ def batch(seqs, raw, extra, y, w, device, flip=False, post=None, phase=False):
     return [torch.from_numpy(a).to(device) for a in (R, E, Y, W, A, M)]
 
 
+def tta_predict(model, s, raw, extra, y, w, post, device):
+    """Test-time views of one night (B.2): rows plain, flip, phase, both.
+
+    flip: mean with the left/right mirrored copy. phase: the night is also
+    re-cut 1-4 s later and run as four more streams; at a window ending at t
+    the newest window of stream o ended 5 - o seconds earlier, so its
+    prediction minus that delay is averaged in. Only past signal is used.
+    """
+    n = len(s)
+    R = np.zeros((5, n) + raw.shape[1:], np.float32)
+    E = np.zeros((5, n, extra.shape[1]), np.float32)
+    R[0], E[0] = raw[s], extra[s]
+    for o in range(1, 5):
+        if n > 1:
+            r, e = phase_shift(s, raw, extra, y, w, post, o)[:2]
+            R[o, :n - 1], E[o, :n - 1] = r, e
+    R, E = torch.from_numpy(R).to(device), torch.from_numpy(E).to(device)
+    p = model(R, E).cpu().numpy()
+    pf = 0.5 * (p + model(R.flip(2), E).cpu().numpy())
+
+    def phase(q):
+        out = q[0].copy()
+        if n > 1:
+            late = np.stack([q[o, :n - 1] - (5 - o) for o in range(1, 5)])
+            out[1:] = (q[0, 1:] + late.sum(0)) / 5.0
+        return np.clip(out, 0, CAP_S)
+    return np.stack([p[0], pf[0], phase(p), phase(pf)])
+
+
 def run_split(raw, extra, y, rec, onset, post, tr, te, args, seed, device,
               keep=None):
-    """keep: a list that receives the trained state_dict (train_final.py)."""
+    """keep: a list that receives the trained state_dict (train_final.py).
+
+    With args.tta the result has 4 rows: plain, flip, phase, both.
+    """
     torch.manual_seed(seed)
     np.random.seed(seed)
     te = te[~post[te]]                   # never test on post-onset windows
@@ -159,7 +201,8 @@ def run_split(raw, extra, y, rec, onset, post, tr, te, args, seed, device,
     tr_seqs = sequences(tr, rec, onset)
     te_seqs = sequences(te, rec, onset) if len(te) else []
     model = CnnGru(extra.shape[1], args.hidden,
-                   n_chans=raw.shape[1], dist=args.tgt == "dist").to(device)
+                   n_chans=raw.shape[1], dist=args.tgt == "dist",
+                   adapt=getattr(args, "adapt", "")).to(device)
     if args.init:
         model.enc.load_state_dict(torch.load(args.init, map_location=device,
                                              weights_only=True))
@@ -211,6 +254,13 @@ def run_split(raw, extra, y, rec, onset, post, tr, te, args, seed, device,
         keep.append({k: v.detach().cpu().clone()
                      for k, v in model.state_dict().items()})
     pred = np.zeros(len(y), np.float32)
+    if getattr(args, "tta", False):
+        views = np.zeros((4, len(y)), np.float32)
+        with torch.no_grad():
+            for s in te_seqs:
+                views[:, s] = tta_predict(model, s, raw, extra, y, w, post,
+                                          device)
+        return views[:, te]
     with torch.no_grad():
         for b in range(0, len(te_seqs), 16):
             chunk = te_seqs[b:b + 16]
@@ -263,6 +313,15 @@ def main():
                     help="training augmentation: re-cut each night at a "
                          "random 0-4 s offset every time it is drawn "
                          "(--mode cnn, no --psg)")
+    ap.add_argument("--adapt", default="", choices=["", "raw", "emb", "rawemb"],
+                    help="causal per-night adaptation: raw = scale the signal "
+                         "by the night's amplitude so far; emb = also feed "
+                         "each embedding minus the night's mean embedding "
+                         "so far")
+    ap.add_argument("--tta", action="store_true",
+                    help="test-time views (--mode cnn, --tgt lin): also score "
+                         "the mean with the mirrored copy, with four streams "
+                         "re-cut 1-4 s later, and both")
     ap.add_argument("--tag", default=None)
     ap.add_argument("--out", default="tracks/sleep_onset/outputs/sweeps")
     args = ap.parse_args()
@@ -290,6 +349,7 @@ def main():
         extra_tr = np.arange(n_muse, len(y))
         print(f"+ {len(np.unique(e['recording']))} PSG streams for training")
     assert not args.phase or args.mode == "cnn"
+    assert not args.tta or (args.mode == "cnn" and args.tgt == "lin")
     y = y.astype(np.float32)
     elapsed = X[:, 0:1]
     tfeat = np.concatenate([np.log1p(elapsed / 60.0) / 3.0, elapsed / 1500.0],
@@ -313,8 +373,9 @@ def main():
         std = Standardizer().fit(X[tr, 2:])
         return np.concatenate([std.transform(X[:, 2:]), tfeat], 1)
 
-    un = np.zeros((args.seeds, len(y)), np.float32)
-    sn = np.zeros((args.seeds, len(seen_te_pre)), np.float32)
+    V = 4 if args.tta else 1             # views: plain, flip, phase, both
+    un = np.zeros((V, args.seeds, len(y)), np.float32)
+    sn = np.zeros((V, args.seeds, len(seen_te_pre)), np.float32)
     for k, (tr, te) in enumerate(folds + [(seen_tr, seen_te)]):
         name = f"unseen fold {k + 1}/5" if k < 5 else "seen split"
         print(f"{name} ({time.time() - t0:.0f} s)", flush=True)
@@ -323,31 +384,35 @@ def main():
             p = run_split(raw, extra, y, rec, onset, post, tr, te, args,
                           args.seed_start + seed, args.device)
             if k < 5:
-                un[seed, te[pre[te]]] = p
+                un[:, seed, te[pre[te]]] = p
             else:
-                sn[seed] = p
+                sn[:, seed] = p
 
-    y, rec, un, seen_te = y[pre], rec[pre], un[:, pre], pos[seen_te_pre]
-    u, s, f = score(y, rec, un.mean(0), seen_te, sn.mean(0))
-    singles = [score(y, rec, un[k], seen_te, sn[k])[2]
-               for k in range(args.seeds)]
-    bu = bin_mae(y, np.clip(un.mean(0), 0, CAP_S), rec)
-    bs = bin_mae(y[seen_te], np.clip(sn.mean(0), 0, CAP_S), rec[seen_te])
+    y, rec, un, seen_te = y[pre], rec[pre], un[:, :, pre], pos[seen_te_pre]
     tag = args.tag or f"cnn_{args.mode}_ep{args.epochs}_aux{args.aux:g}" + (
         "_deriv" if args.deriv else "") + ("_init" if args.init else "") + ("_psg" if args.psg else "") + ("_frozen" if args.freeze else "") + (
         "_phase" if args.phase else "") + (
         "_dist" if args.tgt == "dist" else "") + (
         "_left" if args.ref == "left" else "") + (
+        f"_{args.adapt}" if args.adapt else "") + (
+        "_tta" if args.tta else "") + (
         f"_s{args.seed_start}" if args.seed_start else "")
-    print(f"\n{'model':<34}{'unseen':>8}{'seen':>8}{'FINAL':>8}{'1-seed':>14}"
+    print(f"\n{'model':<40}{'unseen':>8}{'seen':>8}{'FINAL':>8}{'1-seed':>14}"
           "   bin MAE unseen | seen")
-    print(f"{tag:<34}{u:>8.1f}{s:>8.1f}{f:>8.1f}"
-          f"{np.mean(singles):>8.1f} +/-{np.std(singles):>3.1f}   "
-          + " ".join(f"{v:5.1f}" for v in bu) + " | "
-          + " ".join(f"{v:5.1f}" for v in bs))
     os.makedirs(args.out, exist_ok=True)
-    np.savez_compressed(os.path.join(args.out, tag + ".npz"), unseen=un,
-                        seen=sn, seen_te=seen_te)
+    for v, view in enumerate(("", "_flip", "_phase", "_both")[:V]):
+        u, s, f = score(y, rec, un[v].mean(0), seen_te, sn[v].mean(0))
+        singles = [score(y, rec, un[v, k], seen_te, sn[v, k])[2]
+                   for k in range(args.seeds)]
+        bu = bin_mae(y, np.clip(un[v].mean(0), 0, CAP_S), rec)
+        bs = bin_mae(y[seen_te], np.clip(sn[v].mean(0), 0, CAP_S),
+                     rec[seen_te])
+        print(f"{tag + view:<40}{u:>8.1f}{s:>8.1f}{f:>8.1f}"
+              f"{np.mean(singles):>8.1f} +/-{np.std(singles):>3.1f}   "
+              + " ".join(f"{q:5.1f}" for q in bu) + " | "
+              + " ".join(f"{q:5.1f}" for q in bs))
+        np.savez_compressed(os.path.join(args.out, tag + view + ".npz"),
+                            unseen=un[v], seen=sn[v], seen_te=seen_te)
     print(f"({time.time() - t0:.0f} s)")
 
 
