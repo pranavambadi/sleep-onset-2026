@@ -28,8 +28,10 @@ from torch import nn
 
 from validate import seen_split, unseen_splits  # noqa: E402 (sets sys.path)
 from validate_gru import Standardizer, sequences  # noqa: E402
-from sweep_gru import (N_DIST, ORD_STEP, bin_mae, dist_decision,  # noqa: E402
-                       score)
+from sweep_gru import (EVAL_CUTS, MIN_KEEP, N_DIST, ORD_STEP,  # noqa: E402
+                       bin_mae, dist_decision, head_cut, make_inputs, score,
+                       time_inputs)
+from validate import wbmae  # noqa: E402
 from physio_gbm import (BIN_EDGES, BIN_WEIGHTS, CAP_S,  # noqa: E402
                         metric_weights)
 
@@ -64,9 +66,10 @@ class Encoder(nn.Module):
 
 class CnnGru(nn.Module):
     def __init__(self, n_extra, hidden=64, dropout=0.2, n_chans=4,
-                 dist=False, adapt=""):
+                 dist=False, adapt="", bnmask=False):
         super().__init__()
         self.dist = dist
+        self.bnmask = bnmask             # encode real windows only (no pad)
         self.adapt = adapt               # causal per-night adaptation (B.5)
         self.enc = Encoder(n_chans)
         n_emb = 128 if "emb" in adapt else 64
@@ -86,7 +89,15 @@ class CnnGru(nn.Module):
             raw = raw - raw.mean(-1, keepdim=True)
             run = torch.log(raw.std(-1) + 1.0).cumsum(1) / n
             raw = raw * (20.0 / torch.exp(run)).unsqueeze(-1)
-        e = self.enc(raw.flatten(0, 1)).view(B, T, -1)
+        if self.bnmask:                  # padded windows are all zero: keep
+            flat = raw.flatten(0, 1)     # them out of the batch-norm batch
+            real = torch.nan_to_num(flat, nan=1.0).abs().amax((-1, -2)) > 0
+            e = flat.new_zeros(B * T, 64)
+            if real.any():
+                e[real] = self.enc(flat[real]).to(e.dtype)
+            e = e.view(B, T, -1)
+        else:
+            e = self.enc(raw.flatten(0, 1)).view(B, T, -1)
         if "emb" in self.adapt:          # embedding vs the night's mean so far
             e = torch.cat([e, e - e.cumsum(1) / n], -1)
         out, _ = self.gru(self.inp(torch.cat([e, extra], -1)))
@@ -121,11 +132,34 @@ def phase_shift(s, raw, extra, y, w, post, o):
     return r.transpose(1, 0, 2), e, yy, ww, pp.astype(np.float32)
 
 
-def batch(seqs, raw, extra, y, w, device, flip=False, post=None, phase=False):
+def cut_parts(s, raw, extra, y, w, post, hc):
+    """Training night without its first U(0, hc) seconds (the sealed streams
+    lose their opening minutes): elapsed-time inputs counted from the first
+    window kept, metric weights recomputed for the windows that remain."""
+    n_pre = int((post[s] == 0).sum())
+    k = min(int(np.random.uniform(0, hc) // 5), max(n_pre - MIN_KEEP, 0))
+    q = s[k:]
+    e = extra[q].copy()
+    e[:, -2:] = time_inputs(len(q))
+    yy, pp = y[q], post[q].astype(np.float32)
+    ww = np.zeros(len(q), np.float32)
+    pre = pp == 0
+    b = np.digitize(yy, BIN_EDGES_A[1:-1])
+    cnt = np.bincount(b[pre], minlength=4)
+    ww[pre] = (w[s].sum() * BIN_WEIGHTS_A[b[pre]]
+               / (cnt[b[pre]] * BIN_WEIGHTS_A[cnt > 0].sum()))
+    return raw[q], e, yy, ww, pp
+
+
+def batch(seqs, raw, extra, y, w, device, flip=False, post=None, phase=False,
+          hc=0.0):
     """Padded tensors: raw, extra, target, weight, asleep label, real mask."""
-    if phase:                            # training only, --mode cnn
+    if phase or hc > 0:                  # training only
         parts = []
         for s in seqs:
+            if hc > 0:
+                parts.append(cut_parts(s, raw, extra, y, w, post, hc))
+                continue
             o = np.random.randint(5)
             parts.append(phase_shift(s, raw, extra, y, w, post, o) if o else
                          (raw[s], extra[s], y[s], w[s], post[s]))
@@ -202,7 +236,8 @@ def run_split(raw, extra, y, rec, onset, post, tr, te, args, seed, device,
     te_seqs = sequences(te, rec, onset) if len(te) else []
     model = CnnGru(extra.shape[1], args.hidden,
                    n_chans=raw.shape[1], dist=args.tgt == "dist",
-                   adapt=getattr(args, "adapt", "")).to(device)
+                   adapt=getattr(args, "adapt", ""),
+                   bnmask=getattr(args, "bnmask", False)).to(device)
     if args.init:
         model.enc.load_state_dict(torch.load(args.init, map_location=device,
                                              weights_only=True))
@@ -226,7 +261,9 @@ def run_split(raw, extra, y, rec, onset, post, tr, te, args, seed, device,
         for b in range(0, len(order), args.batch):
             chunk = [tr_seqs[i] for i in order[b:b + args.batch]]
             R, E, Y, W, A, M = batch(chunk, raw, extra, y, w, device,
-                                     flip=True, post=post, phase=args.phase)
+                                     flip=not getattr(args, "noflip", False),
+                                     post=post, phase=args.phase,
+                                     hc=getattr(args, "hc", 0.0))
             p, a = model(R, E, with_aux=True)
             if args.tgt == "dist":       # unweighted likelihood, pre-onset
                 lab = torch.clamp(torch.round(Y / ORD_STEP), 0, N_DIST - 1)
@@ -261,17 +298,29 @@ def run_split(raw, extra, y, rec, onset, post, tr, te, args, seed, device,
                 views[:, s] = tta_predict(model, s, raw, extra, y, w, post,
                                           device)
         return views[:, te]
-    with torch.no_grad():
-        for b in range(0, len(te_seqs), 16):
-            chunk = te_seqs[b:b + 16]
-            R, E = batch(chunk, raw, extra, y, w, device)[:2]
-            p = model(R, E)
-            if args.tgt == "dist":       # metric-optimal decision, on CPU
-                p = dist_decision(torch.softmax(p.cpu().float(), -1),
-                                  E[..., -1].cpu() * 1500.0)
-            p = p.cpu().numpy()
-            for i, s in enumerate(chunk):
-                pred[s] = p[i, :len(s)]
+    def run(seqs, out, recount):
+        with torch.no_grad():
+            for b in range(0, len(seqs), 16):
+                chunk = seqs[b:b + 16]
+                R, E = batch(chunk, raw, extra, y, w, device)[:2]
+                if recount:              # elapsed time from the first window
+                    for i, s in enumerate(chunk):
+                        E[i, :len(s), -2:] = torch.from_numpy(
+                            time_inputs(len(s))).to(device)
+                p = model(R, E)
+                if args.tgt == "dist":   # metric-optimal decision, on CPU
+                    p = dist_decision(torch.softmax(p.cpu().float(), -1),
+                                      E[..., -1].cpu() * 1500.0)
+                p = p.cpu().numpy()
+                for i, s in enumerate(chunk):
+                    out[s] = p[i, :len(s)]
+
+    run(te_seqs, pred, False)
+    if getattr(args, "hev", False) and len(te):
+        cuts = np.full((len(EVAL_CUTS), len(y)), np.nan, np.float32)
+        for j, c in enumerate(EVAL_CUTS):
+            run(head_cut(te_seqs, c), cuts[j], True)
+        return np.concatenate([pred[te][None], cuts[:, te]])
     return pred[te]
 
 
@@ -322,11 +371,30 @@ def main():
                     help="test-time views (--mode cnn, --tgt lin): also score "
                          "the mean with the mirrored copy, with four streams "
                          "re-cut 1-4 s later, and both")
+    ap.add_argument("--hc", type=float, default=0.0,
+                    help="train on nights without their first U(0, hc) "
+                         "seconds (sealed streams lose their opening minutes)")
+    ap.add_argument("--hev", action="store_true",
+                    help="also score the test nights without their first "
+                         "120 / 300 / 600 s (saved as <tag>__cutN.npz)")
+    ap.add_argument("--bnmask", action="store_true",
+                    help="encode real windows only (padding stays out of the "
+                         "encoder's batch norm)")
+    ap.add_argument("--noflip", action="store_true",
+                    help="no left/right mirror augmentation")
+    ap.add_argument("--table", default=TABLE,
+                    help="feature table (hybrid inputs, labels, splits); "
+                         "full_table_psg.npz with --cols for the event and "
+                         "stage-probability columns")
+    ap.add_argument("--cols", default="",
+                    help="--mode hybrid: extra column groups by name prefix, "
+                         "as in sweep_gru.py (e.g. fm+post+sem+blink+psg_p)")
     ap.add_argument("--tag", default=None)
     ap.add_argument("--out", default="tracks/sleep_onset/outputs/sweeps")
     args = ap.parse_args()
 
-    t = np.load(TABLE)
+    t = np.load(args.table)
+    names = t["names"] if "names" in t.files else None
     raw = np.load(RAW)["X"]
     y, rec, sub, onset, post = (t[k] for k in ("y", "recording", "subject",
                                                "onset", "post"))
@@ -370,10 +438,15 @@ def main():
     def extra_for(tr):
         if args.mode == "cnn":
             return tfeat
+        if args.cols:                    # same inputs as the feature GRUs
+            return make_inputs(X, tr, "now", args.cols, names)
         std = Standardizer().fit(X[tr, 2:])
         return np.concatenate([std.transform(X[:, 2:]), tfeat], 1)
 
     V = 4 if args.tta else 1             # views: plain, flip, phase, both
+    assert not (args.tta and args.hev)
+    if args.hev:
+        V = 1 + len(EVAL_CUTS)           # full stream, then each head cut
     un = np.zeros((V, args.seeds, len(y)), np.float32)
     sn = np.zeros((V, args.seeds, len(seen_te_pre)), np.float32)
     for k, (tr, te) in enumerate(folds + [(seen_tr, seen_te)]):
@@ -400,6 +473,24 @@ def main():
     print(f"\n{'model':<40}{'unseen':>8}{'seen':>8}{'FINAL':>8}{'1-seed':>14}"
           "   bin MAE unseen | seen")
     os.makedirs(args.out, exist_ok=True)
+    if args.hev:                         # rows cut away are NaN
+        np.savez_compressed(os.path.join(args.out, tag + ".npz"),
+                            unseen=un[0], seen=sn[0], seen_te=seen_te)
+        u, s_, f = score(y, rec, un[0].mean(0), seen_te, sn[0].mean(0))
+        print(f"{tag:<40}{u:>8.1f}{s_:>8.1f}{f:>8.1f}")
+        for j, c in enumerate(EVAL_CUTS):
+            uc, sc = un[1 + j].mean(0), sn[1 + j].mean(0)
+            mu, ms = np.isfinite(uc), np.isfinite(sc)
+            a = wbmae(y[mu], np.clip(uc[mu], 0, CAP_S), rec[mu])
+            ys, rs = y[seen_te], rec[seen_te]
+            b = wbmae(ys[ms], np.clip(sc[ms], 0, CAP_S), rs[ms])
+            print(f"    head cut {c:>4} s{'':<23}{a:>8.1f}{b:>8.1f}"
+                  f"{(a + b) / 2:>8.1f}")
+            np.savez_compressed(os.path.join(args.out, f"{tag}__cut{c}.npz"),
+                                unseen=un[1 + j], seen=sn[1 + j],
+                                seen_te=seen_te)
+        print(f"({time.time() - t0:.0f} s)")
+        return
     for v, view in enumerate(("", "_flip", "_phase", "_both")[:V]):
         u, s, f = score(y, rec, un[v].mean(0), seen_te, sn[v].mean(0))
         singles = [score(y, rec, un[v, k], seen_te, sn[v, k])[2]

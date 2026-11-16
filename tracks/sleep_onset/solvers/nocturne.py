@@ -378,8 +378,11 @@ class Encoder(nn.Module):
 class CnnGRU(nn.Module):
     """Two raw derivations + elapsed time -> seconds to onset."""
 
-    def __init__(self, hidden=64, dropout=0.2):
+    def __init__(self, hidden=64, dropout=0.2, bnmask=False):
         super().__init__()
+        # bnmask: the member was trained with all-zero (padding) windows
+        # kept out of the encoder; an all-zero window gets a zero embedding
+        self.bnmask = bnmask
         self.enc = Encoder(2)
         self.inp = nn.Sequential(nn.Dropout(dropout),
                                  nn.Linear(64 + 2, hidden), nn.GELU())
@@ -389,7 +392,12 @@ class CnnGRU(nn.Module):
 
     def step(self, raw, tfeat, h):
         """raw (1, 2, 640), tfeat (1, 2) -> seconds (float), new state."""
-        e = torch.cat([self.enc(raw), tfeat], -1).unsqueeze(1)
+        if self.bnmask and not bool(
+                torch.nan_to_num(raw, nan=1.0).abs().amax() > 0):
+            emb = raw.new_zeros(1, 64)
+        else:
+            emb = self.enc(raw)
+        e = torch.cat([emb, tfeat], -1).unsqueeze(1)
         out, h = self.gru(self.inp(e), h)
         return float(CAP_S * torch.sigmoid(self.head(out))), h
 
@@ -490,7 +498,9 @@ def load_parts(path):
             m = dict(kind="gru", use=[ALL_NAMES.index(c) for c in d["cols"]],
                      med=d["med"].numpy(), scale=d["scale"].numpy())
         else:
-            nets = [CnnGRU(int(d["hidden"])) for _ in d["seeds"]]
+            nets = [CnnGRU(int(d["hidden"]),
+                           bnmask=bool(d.get("bnmask", False)))
+                    for _ in d["seeds"]]
             m = dict(kind="cnn", ref=d["ref"])
         for net, state in zip(nets, d["seeds"]):
             net.load_state_dict(state)

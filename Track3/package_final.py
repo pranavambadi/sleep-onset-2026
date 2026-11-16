@@ -33,28 +33,47 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from train_final import (MEMBERS, OUT, RAW, TABLE, predict_cnn,  # noqa: E402
-                         predict_gru, rows_for)
+from train_final import (MEMBERS, OUT, RAW, TABLE, VARIANTS,  # noqa: E402
+                         predict_cnn, predict_gru, rows_for)
 from validate import wbmae  # noqa: E402
 from validate_gru import sequences  # noqa: E402
 from sweep_gru import _load  # noqa: E402
 from physio_gbm import CAP_S  # noqa: E402
 
 SOLVER = "tracks/sleep_onset/solvers/nocturne.py"
-ORDER = ["dist256", "dist256L2", "dist384", "cnn_hmc", "cnn_boas"]
+FIVE = ["dist256", "dist256L2", "dist384", "cnn_hmc", "cnn_boas"]
+# Packages (--pack): label in weights.pt -> (train_final variant, member).
+# "": sealed-2 (Nocturne), full-night training. "hc": the five members
+# trained on head-cut nights. "hc7": those five plus the two full-night CNNs
+# (best on head-cut test nights in cross-validation, Nov 16).
+PACKS = {
+    "": {n: ("", n) for n in FIVE},
+    "hc": {n: ("hc", n) for n in FIVE},
+    "hc7": {**{n: ("hc", n) for n in FIVE},
+            "cnn_hmc_full": ("", "cnn_hmc"), "cnn_boas_full": ("", "cnn_boas")},
+}
+ORDER, SRC = list(FIVE), {}
+
+
+def set_pack(pack, suffix):
+    global ORDER
+    ORDER = list(PACKS[pack])
+    for label, (variant, member) in PACKS[pack].items():
+        SRC[label] = (os.path.join(OUT, VARIANTS[variant]["out"] + suffix,
+                                   member + ".pt"), MEMBERS[member]["kind"])
 
 
 def build(src, dst):
     os.makedirs(dst, exist_ok=True)
     ck = dict(order=ORDER,
-              members={n: torch.load(os.path.join(src, n + ".pt"),
-                                     weights_only=True) for n in ORDER},
+              members={n: torch.load(SRC[n][0], weights_only=True)
+                       for n in ORDER},
               stage_enc=torch.load(OUT + "/psg_encoder.pt", weights_only=True),
               stage_head=torch.load(OUT + "/psg_encoder_head.pt",
                                     weights_only=True))
     for n in ORDER:
         d = ck["members"][n]
-        assert d["kind"] == MEMBERS[n]["kind"] and len(d["seeds"]) == 3, n
+        assert d["kind"] == SRC[n][1] and len(d["seeds"]) == 3, n
     torch.save(ck, os.path.join(dst, "weights.pt"))
     shutil.copyfile(SOLVER, os.path.join(dst, "submission.py"))
     nights = sorted({ck["members"][n]["n_nights"] for n in ORDER})
@@ -84,8 +103,8 @@ def check(src, dst, nights, device):
     raw4 = np.load(RAW)["X"]
     ref = []
     for n in ORDER:                      # table-based, as train_final --check
-        path = os.path.join(src, n + ".pt")
-        p = (predict_gru(path, X, names, seqs) if MEMBERS[n]["kind"] == "gru"
+        path, kind = SRC[n]
+        p = (predict_gru(path, X, names, seqs) if kind == "gru"
              else predict_cnn(path, X, raw4, seqs, device))
         ref.append(p.mean(0))
     ref = np.clip(np.mean(ref, 0), 0, CAP_S)
@@ -142,6 +161,38 @@ def crop_check(model, seqs, raw4, full, y, rec, crops):
               f"{wbmae(yt[rows], out[rows], rec[rows]):>9.2f}")
 
 
+def head_check(model, seqs, raw4, full, y, rec, heads):
+    """Sealed streams without their opening minutes (organizers, Nov 16).
+
+    Each held-out night is streamed from `head` seconds after the recording
+    start (the model then counts elapsed time from that point). Nights with
+    no window left before onset drop out. All remaining windows are scored,
+    next to the full-stream predictions for the same windows.
+    """
+    yt = np.clip(y, 0, CAP_S)
+    print("\nstreams without their first N seconds (same windows scored "
+          "both ways)")
+    print(f"{'head':>6}{'nights cut':>12}{'full stream':>13}{'cut':>9}")
+    for head in heads:
+        k = int(head // 5)
+        out = np.zeros(len(y), np.float32)
+        rows, cut = [], 0
+        for s in seqs:
+            if len(s) <= k:              # nothing left before onset
+                continue
+            s = s[k:]
+            cut += 1
+            rows.append(s)
+            m = copy.deepcopy(model)
+            m.reset_state()
+            for i in s:
+                out[i] = m.predict(torch.from_numpy(raw4[i][None]))[0]
+        rows = np.concatenate(rows)
+        print(f"{head:>6}{cut:>12}"
+              f"{wbmae(yt[rows], full[rows], rec[rows]):>13.2f}"
+              f"{wbmae(yt[rows], out[rows], rec[rows]):>9.2f}", flush=True)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--rows", default="all", choices=["all", "fold0"])
@@ -151,18 +202,27 @@ def main():
     ap.add_argument("--crops", default="",
                     help="with --check: also stream each night cropped to "
                          "its last N seconds, e.g. 1200,900,600")
+    ap.add_argument("--heads", default="",
+                    help="with --check: also stream each night without its "
+                         "first N seconds, e.g. 60,120,180,300")
     ap.add_argument("--device",
                     default="cuda" if torch.cuda.is_available() else "cpu")
+    ap.add_argument("--pack", default="", choices=sorted(PACKS),
+                    help="which members go in (see PACKS)")
     args = ap.parse_args()
     suffix = "" if args.rows == "all" else "_fold0"
-    src = os.path.join(OUT, "final" + suffix)
-    dst = os.path.join(OUT, "Nocturne" + suffix)
+    set_pack(args.pack, suffix)
+    src = None
+    dst = os.path.join(OUT, "Nocturne" + (
+        "_" + args.pack if args.pack else "") + suffix)
     build(src, dst)
     if args.check:
         assert args.rows == "fold0", "the check needs --rows fold0"
         res = check(src, dst, args.nights, args.device)
         if args.crops:
             crop_check(*res, [int(c) for c in args.crops.split(",")])
+        if args.heads:
+            head_check(*res, [int(c) for c in args.heads.split(",")])
 
 
 if __name__ == "__main__":

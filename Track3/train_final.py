@@ -40,7 +40,7 @@ import torch
 from validate import wbmae  # noqa: E402 (sets sys.path)
 from validate_gru import Standardizer, _pad, sequences  # noqa: E402
 from sweep_gru import (Net, _load, _splits, make_inputs,  # noqa: E402
-                       parse_config, train_predict)
+                       parse_config, train_predict, warm_inputs)
 from physio_gbm import CAP_S, feature_names, metric_weights  # noqa: E402
 
 TABLE = "tracks/sleep_onset/data/full_table_psg.npz"
@@ -69,6 +69,25 @@ MEMBERS = {
 CNN_ARGS = dict(aux=1.0, hidden=64, tgt="lin", freeze=False, lr=2e-3,
                 enc_lr_scale=0.3, epochs=20, batch=16, phase=False)
 
+# Variants of the member set (--variant): the same five members trained for
+# sealed streams that lose their opening minutes (organizers, Nov 16).
+# gru: appended to every GRU config; cnn: overrides of CNN_ARGS; out: folder.
+VARIANTS = {
+    "": dict(gru="", cnn={}, out="final"),
+    "hc": dict(gru=",hc=300.0", cnn=dict(hc=600.0, bnmask=True),
+               out="final_hc"),
+}
+VARIANT = VARIANTS[""]
+
+
+def set_variant(name):
+    global VARIANT
+    VARIANT = VARIANTS[name]
+    for m in MEMBERS.values():
+        if m["kind"] == "gru":
+            m["cfg"] += VARIANT["gru"]
+    CNN_ARGS.update(VARIANT["cnn"])
+
 
 def rows_for(mode, sub, rec):
     """Training and check rows (check rows are empty for the real fit)."""
@@ -92,7 +111,8 @@ def derivations(raw, ref):
 # Feature GRUs
 # ---------------------------------------------------------------------------
 def fit_gru(job):
-    name, mode, out_dir = job
+    name, mode, out_dir, variant = job
+    set_variant(variant)                 # worker process: fresh module
     torch.set_num_threads(1)             # as in the sweeps (bit-identical)
     m = MEMBERS[name]
     cfg = parse_config(m["cfg"])
@@ -107,8 +127,11 @@ def fit_gru(job):
     real = np.ones(len(y), np.float32)
     tr_seqs = sequences(tr, rec, onset)
     keep = []
+    warm = warm_inputs(X, tr, cfg, names) if cfg["hc"] > 0 else None
+    assert cfg["hc"] == 0 or warm is not None, "run build_warm_table.py"
     for s in range(SEEDS):
-        train_predict(inp, y32, w, tr_seqs, [], cfg, s, asleep, real, keep)
+        train_predict(inp, y32, w, tr_seqs, [], cfg, s, asleep, real, keep,
+                      warm=warm)
     # the scaler that make_inputs fitted, stored for inference
     n_feat = len(feature_names())
     pref = tuple(p for p in cfg["cols"].split("+") if p)
@@ -164,6 +187,8 @@ def fit_cnn(name, mode, out_dir, device):
         run_split(raw, extra, y.astype(np.float32), rec, onset, post, tr,
                   np.zeros(0, int), args, s, device, keep)
     torch.save(dict(kind="cnn", ref=m["ref"], hidden=CNN_ARGS["hidden"],
+                    bnmask=bool(CNN_ARGS.get("bnmask", False)),
+                    hc=float(CNN_ARGS.get("hc", 0.0)),
                     n_nights=int(len(np.unique(rec[tr]))), seeds=keep),
                os.path.join(out_dir, name + ".pt"))
 
@@ -175,7 +200,8 @@ def predict_cnn(path, X, raw4, seqs, device):
     extra = time_feats(X[:, 0])
     pred = np.zeros((len(d["seeds"]), len(X)), np.float32)
     for k, sd in enumerate(d["seeds"]):
-        model = CnnGru(2, d["hidden"], n_chans=2).to(device)
+        model = CnnGru(2, d["hidden"], n_chans=2,
+                       bnmask=d.get("bnmask", False)).to(device)
         model.load_state_dict(sd)
         model.eval()
         with torch.no_grad():
@@ -223,15 +249,20 @@ def main():
     ap.add_argument("--device",
                     default="cuda" if torch.cuda.is_available() else "cpu")
     ap.add_argument("--check-only", action="store_true")
+    ap.add_argument("--variant", default="", choices=sorted(VARIANTS),
+                    help="hc: members trained on head-cut nights")
     args = ap.parse_args()
     names_ = args.members.split(",")
-    out_dir = os.path.join(OUT, "final" if args.rows == "all" else "final_fold0")
+    set_variant(args.variant)
+    out_dir = os.path.join(OUT, VARIANT["out"] + (
+        "" if args.rows == "all" else "_fold0"))
     os.makedirs(out_dir, exist_ok=True)
     t0 = time.time()
     if not args.check_only:
         grus = [n for n in names_ if MEMBERS[n]["kind"] == "gru"]
         with ProcessPoolExecutor(max(1, len(grus))) as ex:
-            futs = [ex.submit(fit_gru, (n, args.rows, out_dir)) for n in grus]
+            futs = [ex.submit(fit_gru, (n, args.rows, out_dir, args.variant))
+                    for n in grus]
             for n in names_:             # CNNs on the GPU meanwhile
                 if MEMBERS[n]["kind"] == "cnn":
                     fit_cnn(n, args.rows, out_dir, args.device)
@@ -243,8 +274,8 @@ def main():
         d = torch.load(os.path.join(out_dir, n + ".pt"), weights_only=True)
         print(f"{n:<12}{d['kind']}  {len(d['seeds'])} seeds  "
               f"{d['n_nights']} nights")
-    if args.rows == "fold0":
-        check(names_, out_dir, args.device)
+    if args.rows == "fold0" and not args.variant:
+        check(names_, out_dir, args.device)      # vs the sweeps' saved files
 
 
 if __name__ == "__main__":

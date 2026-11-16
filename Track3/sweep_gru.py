@@ -60,7 +60,8 @@ from physio_gbm import (BIN_EDGES, CAP_S, feature_names,  # noqa: E402
 
 DEFAULTS = dict(h=64, L=1, do=0.2, wd=1e-2, ep=20, lr=2e-3, inp="now",
                 tgt="lin", frac=1.0, cols="", aux=0.0, nz=0.0, nzm="drop",
-                gam=0.0, sp=0, tw=0.0, twm="far", wide=0, lam=1.0)
+                gam=0.0, sp=0, tw=0.0, twm="far", wide=0, lam=1.0,
+                nsp=0.0, nk=6, sm=0.0, hc=0.0, hl=0.0, hev=0, noel=0)
 ORD_STEP = 5.0
 ORD_THR = np.arange(ORD_STEP / 2, CAP_S, ORD_STEP, dtype=np.float32)  # 120
 LOG_CAP = float(np.log1p(CAP_S))
@@ -69,6 +70,18 @@ N_DIST = 121                 # remaining time 0, 5, ..., 595 s and ">= 600"
 N_POST = 60                  # sp=1: 5, 10, ..., 300 s AFTER onset (training)
 N_WIDE = 301                 # wide=1: remaining time 0, 5, ..., 1500 s
 TD_WARMUP, TD_DECAY = 5, 0.97    # lam < 1: epochs on hard labels; target EMA
+# Sealed streams lose their opening minutes (organizers, Nov 16; the length
+# is not published). hc > 0 trains on nights whose first U(0, hc) seconds are
+# removed (U(hl, hc) with hl > 0), elapsed time counted from the first
+# window kept; hc > 0 or
+# hev=1 also scores the test nights with these fixed cuts (seconds).
+EVAL_CUTS = (0, 120, 300, 600)
+MIN_KEEP = 2                     # training: windows left before onset
+EVAL_KEEP = 1                    # test: nights with nothing left drop out
+# Event features of a stream that starts late: the 30-s buffer is short for
+# the first 5 windows (build_warm_table.py); used for every head-cut night
+WARM = "tracks/sleep_onset/data/full_table_warm.npz"
+N_WARM = 5
 
 
 def dist_decision(prob, elapsed, power=1.0, excess=150.0):
@@ -134,8 +147,9 @@ def config_name(cfg):
 # ---------------------------------------------------------------------------
 # Inputs and model
 # ---------------------------------------------------------------------------
-def make_inputs(X, tr, kind, cols="", names=None):
-    """Network inputs; the scaler sees training rows only."""
+def make_inputs(X, tr, kind, cols="", names=None, fit_X=None):
+    """Network inputs; the scaler sees training rows only (of fit_X if
+    given: the full-stream table, when X holds late-start features)."""
     n_feat = len(feature_names())
     if names is None:                    # feature_table.npz (GBM cache)
         use = np.arange(2, 2 + n_feat if kind == "now" else X.shape[1])
@@ -145,7 +159,7 @@ def make_inputs(X, tr, kind, cols="", names=None):
                if j < 2 + n_feat or cols == "all"
                or (pre and str(names[j]).startswith(pre))]
     F = X[:, use]
-    std = Standardizer().fit(F[tr])
+    std = Standardizer().fit(F[tr] if fit_X is None else fit_X[tr][:, use])
     elapsed = X[:, 0:1]
     t = np.concatenate([np.log1p(elapsed / 60.0) / 3.0, elapsed / 1500.0], 1)
     return np.concatenate([std.transform(F), t.astype(np.float32)], 1)
@@ -165,9 +179,34 @@ class Net(nn.Module):
                  "dist": self.nm + N_POST * self.sp}.get(self.tgt, 1)
         self.head = nn.Sequential(nn.Dropout(do), nn.Linear(h, n_out))
         self.aux = nn.Linear(h, 1) if cfg["aux"] > 0 else None
+        # nsp > 0 (training only): predict the mean input features of the
+        # next nk windows from the state, as a self-supervised extra loss
+        self.fut = (nn.Linear(h, n_in - 2) if cfg.get("nsp", 0.0) > 0
+                    else None)
+        self.sm = cfg.get("sm", 0.0)     # label smoothing: sd in classes
+        self.noel = cfg.get("noel", 0)   # 1: no elapsed-time inputs
+        self.last = None
+
+    def future_loss(self, x, lens, k):
+        """Smooth-L1 between fut(state at t) and the mean of the inputs of
+        windows t+1 .. t+k, where all k exist in the training sequence."""
+        f = x[..., :-2]
+        c = torch.cat([torch.zeros_like(f[:, :1]), f.cumsum(1)], 1)
+        T = f.shape[1]
+        if T <= k:
+            return f.sum() * 0.0
+        tgt = (c[:, k + 1:] - c[:, 1:T - k + 1]) / k        # t = 0 .. T-k-1
+        ok = (torch.arange(T - k).unsqueeze(0)
+              < (torch.as_tensor(lens).unsqueeze(1) - k)).float()
+        e = nn.functional.smooth_l1_loss(self.fut(self.last[:, :T - k]), tgt,
+                                         reduction="none").mean(-1)
+        return (ok * e).sum() / ok.sum().clamp(min=1.0)
 
     def forward(self, x, with_aux=False):
+        if self.noel:
+            x = torch.cat([x[..., :-2], torch.zeros_like(x[..., -2:])], -1)
         out, _ = self.gru(self.inp(x))
+        self.last = out
         z = self.head(out)                          # raw outputs (B, T, n_out)
         return (z, self.aux(out).squeeze(-1)) if with_aux else z
 
@@ -184,6 +223,19 @@ class Net(nn.Module):
                 since = torch.clamp(torch.ceil(-y / ORD_STEP) - 1, 0,
                                     N_POST - 1)
                 lab = torch.where(y < 0, self.nm + since, lab)
+            if g is None and self.sm > 0 and self.training:
+                # soft labels: a Gaussian of sd `sm` classes (5 s each)
+                # around the label, renormalised on the grid; the last
+                # class (">= 600") and post-onset classes stay hard
+                k = torch.arange(self.nm, dtype=z.dtype)
+                g = torch.exp(-0.5 * ((k - lab.unsqueeze(-1)) / self.sm) ** 2)
+                g[..., -1] = 0.0
+                hard = (lab >= self.nm - 1).unsqueeze(-1)
+                g = torch.where(hard, nn.functional.one_hot(
+                    lab.long().clamp(max=self.nm - 1), self.nm).to(z.dtype),
+                    g / g.sum(-1, keepdim=True).clamp(min=1e-8))
+                if z.shape[-1] > self.nm:
+                    g = torch.cat([g, torch.zeros_like(z[..., self.nm:])], -1)
             if g is not None:
                 e = -(g * torch.log_softmax(z, -1)).sum(-1) * 20.0
             else:
@@ -241,6 +293,53 @@ def warp_night(s, y, asleep, rng, tw, mode):
     return idx, yn.astype(np.float32), t.astype(np.float32)
 
 
+def time_inputs(n):
+    e = 5.0 * np.arange(1, n + 1)
+    return np.stack([np.log1p(e / 60.0) / 3.0, e / 1500.0],
+                    1).astype(np.float32)
+
+
+def cut_night(s, y, asleep, rng, hc, hl=0.0):
+    """hc > 0: drop the first U(0, hc) seconds of one training night (at
+    least MIN_KEEP pre-onset windows stay). Returns the rows kept, their
+    targets (unchanged) and elapsed-time inputs counted from the cut."""
+    n_pre = len(s) if asleep is None else int((asleep[s] == 0).sum())
+    k = min(int(rng.uniform(hl, hc) // 5), max(n_pre - MIN_KEEP, 0))
+    idx = s[k:]
+    return idx, y[idx], time_inputs(len(idx)), k
+
+
+def head_cut(seqs, cut):
+    """Test nights without their first `cut` seconds; nights with no window
+    left before onset drop out."""
+    k = int(cut // 5)
+    return [q[k:] for q in seqs if len(q) - k >= EVAL_KEEP]
+
+
+def set_warm(x, i, idx, warm):
+    """Row i of a padded batch holds a night that starts late: its first
+    windows get the short-buffer event features."""
+    if warm is not None:
+        n = min(N_WARM, len(idx))
+        x[i, :n, :-2] = warm[torch.arange(n), torch.as_tensor(idx[:n]), :-2]
+
+
+def warm_inputs(X, tr, cfg, names):
+    """(N_WARM, rows, n_in) network inputs with the late-start event
+    features (build_warm_table.py), scaled like the full-stream inputs."""
+    if names is None or not os.path.exists(WARM):
+        return None
+    wt = np.load(WARM)
+    ev = [[str(n) for n in names].index(str(n)) for n in wt["names"]]
+    warm = []
+    for j in range(N_WARM):
+        Xw = X.copy()
+        Xw[:, ev] = wt["warm"][j]
+        warm.append(make_inputs(Xw, tr, cfg["inp"], cfg["cols"], names,
+                                fit_X=X))
+    return torch.from_numpy(np.stack(warm))
+
+
 def td_targets(pbar, lab, n_pre, lam):
     """lam < 1: lambda-return targets, built backwards over each night.
 
@@ -264,9 +363,11 @@ def td_targets(pbar, lab, n_pre, lam):
 
 
 def train_predict(inp, y, w, tr_seqs, te_seqs, cfg, seed, asleep=None,
-                  real=None, keep=None, prob=None):
+                  real=None, keep=None, prob=None, cuts=None, warm=None):
     """keep: a list that receives the trained state_dict (train_final.py).
-    prob: (len(y), N_DIST) float16 array filled with the test rows' P(r)."""
+    prob: (len(y), N_DIST) float16 array filled with the test rows' P(r).
+    cuts: also return predictions for head-cut test nights (EVAL_CUTS):
+    (pred, array (len(cuts), len(y)) with NaN on rows cut away)."""
     torch.manual_seed(seed)
     rng = np.random.default_rng(seed)
     model = Net(inp.shape[1], cfg)
@@ -274,6 +375,7 @@ def train_predict(inp, y, w, tr_seqs, te_seqs, cfg, seed, asleep=None,
                             weight_decay=cfg["wd"])
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=cfg["ep"])
     tw, lam = cfg.get("tw", 0.0), cfg.get("lam", 1.0)
+    hc = cfg.get("hc", 0.0)
     wrng = np.random.default_rng(seed + 1000)        # warps only
     target = copy.deepcopy(model).eval() if lam < 1 else None
     for ep in range(cfg["ep"]):
@@ -285,14 +387,21 @@ def train_predict(inp, y, w, tr_seqs, te_seqs, cfg, seed, asleep=None,
                 warped = [warp_night(q, y, asleep, wrng, tw, cfg["twm"])
                           for q in chunk]
                 chunk = [v[0] for v in warped]
+            elif hc > 0:
+                warped = [cut_night(q, y, asleep, wrng, hc, cfg.get("hl", 0.0))
+                          for q in chunk]
+                chunk = [v[0] for v in warped]
             if cfg["aux"] > 0:
                 x, yt, wt, at, rt = _pad(chunk, [inp, y, w, asleep, real],
                                          "cpu")
             else:
                 x, yt, wt = _pad(chunk, [inp, y, w], "cpu")
                 at = rt = None
-            if tw > 0:
-                for i, (_, yn, tn) in enumerate(warped):
+            if tw > 0 or hc > 0:
+                for i, v in enumerate(warped):
+                    yn, tn = v[1], v[2]
+                    if hc > 0 and v[3] > 0:
+                        set_warm(x, i, v[0], warm)
                     yt[i, :len(yn)] = torch.from_numpy(yn)
                     x[i, :len(tn), -2:] = torch.from_numpy(tn)
             g = None
@@ -310,6 +419,9 @@ def train_predict(inp, y, w, tr_seqs, te_seqs, cfg, seed, asleep=None,
                         + cfg["aux"] * 100.0 * (rt * bce).sum() / rt.sum())
             else:
                 loss = model.loss(model(x), yt, wt, g=g)
+            if model.fut is not None:
+                loss = loss + cfg["nsp"] * 20.0 * model.future_loss(
+                    x, [len(q) for q in chunk], cfg["nk"])
             opt.zero_grad()
             loss.backward()
             nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -336,7 +448,23 @@ def train_predict(inp, y, w, tr_seqs, te_seqs, cfg, seed, asleep=None,
                 pred[s] = p[i, :len(s)]
                 if prob is not None:
                     prob[s] = q[i, :len(s)]
-    return pred
+    if cuts is None:
+        return pred
+    out = np.full((len(cuts), len(y)), np.nan, np.float32)
+    with torch.no_grad():
+        for j, c in enumerate(cuts):
+            seqs = head_cut(te_seqs, c)
+            for b in range(0, len(seqs), 64):
+                chunk = seqs[b:b + 64]
+                (x,) = _pad(chunk, [inp], "cpu")
+                for i, q in enumerate(chunk):
+                    x[i, :len(q), -2:] = torch.from_numpy(time_inputs(len(q)))
+                    if c > 0:
+                        set_warm(x, i, q, warm)
+                p = model.seconds(model(x), x[..., -1] * 1500.0).numpy()
+                for i, q in enumerate(chunk):
+                    out[j, q] = p[i, :len(q)]
+    return pred, out
 
 
 # ---------------------------------------------------------------------------
@@ -460,16 +588,24 @@ def job(args):
                             cfg["sp"], cfg["wide"])
     asleep = None if post is None else post.astype(np.float32)
     tr_seqs, te_seqs = sequences(tr, rec, onset), sequences(te, rec, onset)
-    preds, probs = [], []
+    preds, probs, cutp = [], [], []
+    cuts = EVAL_CUTS if cfg["hc"] > 0 or cfg["hev"] else None
+    assert not (cfg["tw"] and cfg["hc"])
+    warm = warm_inputs(X, tr, cfg, names) if cuts is not None else None
     for s in range(n_seeds):
         q = (np.zeros((len(y), N_DIST), np.float16)
              if save_prob and cfg["tgt"] == "dist" and not cfg["wide"]
              else None)
-        preds.append(train_predict(inp, y32, w, tr_seqs, te_seqs, cfg, s,
-                                   asleep, real, prob=q)[te])
+        r = train_predict(inp, y32, w, tr_seqs, te_seqs, cfg, s,
+                          asleep, real, prob=q, cuts=cuts, warm=warm)
+        if cuts is not None:
+            cutp.append(r[1][:, te])
+            r = r[0]
+        preds.append(r[te])
         if q is not None:
             probs.append(q[te])
-    return split, te, np.stack(preds), (np.stack(probs) if probs else None)
+    return (split, te, np.stack(preds), (np.stack(probs) if probs else None),
+            (np.stack(cutp, 1) if cutp else None))    # (cuts, seeds, rows)
 
 
 # ---------------------------------------------------------------------------
@@ -546,13 +682,19 @@ def main():
         keep_prob = results[i * 6][3] is not None
         if keep_prob:
             unq = np.zeros((args.seeds, len(y), N_DIST), np.float16)
-        for split, te, preds, probs in results[i * 6:(i + 1) * 6]:
+        has_cuts = results[i * 6][4] is not None
+        if has_cuts:
+            unc = np.full((len(EVAL_CUTS), args.seeds, len(y)), np.nan,
+                          np.float32)
+        for split, te, preds, probs, cutp in results[i * 6:(i + 1) * 6]:
             if split == "seen":
-                sn, snq = preds, probs
+                sn, snq, snc = preds, probs, cutp
             else:
                 un[:, te] = preds
                 if keep_prob:
                     unq[:, te] = probs
+                if has_cuts:
+                    unc[:, :, te] = cutp
         yp, rp, unp = y[pre], rec[pre], un[:, pre]
         pos = np.cumsum(pre) - 1                 # row -> index among pre rows
         u, s, f = score(yp, rp, unp.mean(0), pos[seen_te], sn.mean(0))
@@ -576,6 +718,18 @@ def main():
         if keep_prob:
             np.savez(os.path.join(args.out, f"{name}{tag}__prob.npz"),
                      unseen=unq[:, pre], seen=snq, seen_te=pos[seen_te])
+        if has_cuts:                     # same nights without their first c s
+            for j, c in enumerate(EVAL_CUTS):
+                uc, sc = unc[j][:, pre].mean(0), snc[j].mean(0)
+                mu, ms = np.isfinite(uc), np.isfinite(sc)
+                a = wbmae(yp[mu], np.clip(uc[mu], 0, CAP_S), rp[mu])
+                ys, rs = y[seen_te], rec[seen_te]
+                b = wbmae(ys[ms], np.clip(sc[ms], 0, CAP_S), rs[ms])
+                print(f"    head cut {c:>4} s{'':<25}{a:>8.1f}{b:>8.1f}"
+                      f"{(a + b) / 2:>8.1f}")
+                np.savez_compressed(
+                    os.path.join(args.out, f"{name}{tag}__cut{c}.npz"),
+                    unseen=unc[j][:, pre], seen=snc[j], seen_te=pos[seen_te])
     print(f"\n({time.time() - t0:.0f} s) W-bMAE seconds, lower is better. "
           "FINAL uses the seed-averaged prediction; '1-seed' is the mean "
           "+/- sd of single-seed FINALs.")

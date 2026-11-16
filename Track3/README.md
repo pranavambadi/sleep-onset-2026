@@ -110,3 +110,24 @@ Experiments that gave no gain (kept as the record; not part of the candidate):
 
 Earlier models: `tracks/sleep_onset/solvers/physio_gbm.py` (sealed-1) and
 `physio_gru.py` (Lullaby, never submitted).
+
+## Head-cut candidate (Nov 16)
+
+Since Nov 16 the sealed streams do not contain the opening minutes of a
+recording (length not published). The candidate for that protocol:
+
+    python Track3/build_warm_table.py                 # late-start event features (7 min)
+    python Track3/train_final.py --variant hc --rows fold0
+    python Track3/package_final.py --pack hc7 --rows fold0 --check --heads 120,300,600
+    python Track3/train_final.py --variant hc         # 540 nights -> outputs/final_hc/
+    python Track3/package_final.py --pack hc7         # -> outputs/Nocturne_hc7/
+
+`--variant hc` trains the same five members with the first U(0, 300) s
+(feature GRUs) or U(0, 600) s (CNNs, with zero-padded windows kept out of
+the encoder's batch norm) of every training night removed at each draw and
+elapsed time counted from the first window kept. `--pack hc7` adds
+sealed-2's two full-night CNNs from `outputs/final/`; `--pack hc` is the
+five head-cut members alone. Cross-validation on head-cut test nights:
+`sweep_gru.py` with `hc=300.0` or `hev=1`, `validate_cnn.py --hev [--hc 600
+--bnmask]`, then `score_cuts.py` (same windows for every model). Other
+Nov 16 tools: `stack_oof.py` (second-level models, no gain).
