@@ -131,3 +131,26 @@ five head-cut members alone. Cross-validation on head-cut test nights:
 `sweep_gru.py` with `hc=300.0` or `hev=1`, `validate_cnn.py --hev [--hc 600
 --bnmask]`, then `score_cuts.py` (same windows for every model). Other
 Nov 16 tools: `stack_oof.py` (second-level models, no gain).
+
+## Ten-member candidates (Nov 17)
+
+`train_final.py` now reads `full_table_psg_cov.npz`, a superset of
+`full_table_psg.npz` with the covariance blocks (members select columns by
+name, so the other members get the same inputs as before). After the
+head-cut steps above:
+
+    python Track3/build_cov_table.py                  # covariance blocks + cov_ref.npz (~3 min)
+    # sealed-5 (hc10): sealed-3's seven + three GRUs with the prediction loss
+    python Track3/train_final.py --variant hc --members dist256n,dist256L2n,dist384n
+    python Track3/package_final.py --pack hc10
+    # hc10cv: the six feature GRUs with the 2-min stream contrast (cm=2),
+    # three of them with the covariance block
+    python Track3/train_final.py --variant hc --members dist256v,dist256L2v,dist384v,dist256nc,dist256L2nc,dist384nc
+    python Track3/package_final.py --pack hc10cv      # weights.pt carries cov_W
+
+Add `--rows fold0` to both, and `--check --heads 120,240,300,600` to the
+packaging, for the streamed check on held-out nights. Cross-validation:
+`sweep_gru.py` configs with `cm=2` and `cols=...+cv` on
+`--table tracks/sleep_onset/data/full_table_psg_cov.npz`, then
+`score_cuts.py`. The ideas came from the Nov 17 reviews
+(`docs/research_review_nov17/VETTING.md`).
