@@ -64,14 +64,67 @@ class Encoder(nn.Module):
         return self.proj(torch.cat([h.mean(-1), h.amax(-1)], 1))
 
 
+class ReveEnc(nn.Module):
+    """--enc reve: the pretrained REVE transformer (braindecode,
+    brain-bzh/reve-base, 69 M parameters) as the window encoder, fine-tuned.
+    (N, 4, 640) raw microvolts [TP9, AF7, AF8, TP10] -> (N, 64). Each window
+    is resampled to 200 Hz and z-scored per channel (REVE's input
+    convention); the log amplitude of each channel, which the z-score
+    removes, is appended to the pooled token features. `last` > 0 trains
+    only the last `last` transformer blocks."""
+
+    def __init__(self, out=64, dropout=0.1, last=0):
+        super().__init__()
+        from braindecode.models import REVE
+        m = REVE.from_pretrained("brain-bzh/reve-base", n_outputs=1,
+                                 n_chans=4, n_times=1000, sfreq=200,
+                                 chs_info=None)
+        m.default_pos = m.get_positions(["TP9", "AF7", "AF8", "TP10"])
+        self.fm = m
+        self.proj = nn.Sequential(nn.Dropout(dropout),
+                                  nn.Linear(512 + 4, out), nn.GELU())
+        if last:
+            blocks = None
+            for mod in m.modules():      # the longest ModuleList = the blocks
+                if isinstance(mod, nn.ModuleList) and (
+                        blocks is None or len(mod) > len(blocks)):
+                    blocks = mod
+            for p in m.parameters():
+                p.requires_grad = False
+            for p in blocks[-last:].parameters():
+                p.requires_grad = True
+
+    def _feats(self, x):
+        with torch.autocast("cuda", dtype=torch.float16,
+                            enabled=x.is_cuda):
+            f = self.fm(x, return_features=True)
+            f = f["features"] if isinstance(f, dict) else f
+        return f.float().mean((1, 2))
+
+    def forward(self, x):
+        x = torch.nan_to_num(x, nan=0.0, posinf=0.0, neginf=0.0)
+        x = x - x.mean(-1, keepdim=True)
+        sd = x.std(-1, keepdim=True, unbiased=False)
+        amp = torch.log1p(sd.squeeze(-1)) / 5.0
+        x = nn.functional.interpolate(x / sd.clamp_min(1e-6), size=1000,
+                                      mode="linear", align_corners=False)
+        x = x.clamp(-15.0, 15.0)
+        if self.training:
+            f = self._feats(x)
+        else:                            # bounded memory at test time
+            f = torch.cat([self._feats(x[a:a + 1024])
+                           for a in range(0, len(x), 1024)])
+        return self.proj(torch.cat([f, amp], -1))
+
+
 class CnnGru(nn.Module):
     def __init__(self, n_extra, hidden=64, dropout=0.2, n_chans=4,
-                 dist=False, adapt="", bnmask=False):
+                 dist=False, adapt="", bnmask=False, enc="cnn", last=0):
         super().__init__()
         self.dist = dist
         self.bnmask = bnmask             # encode real windows only (no pad)
         self.adapt = adapt               # causal per-night adaptation (B.5)
-        self.enc = Encoder(n_chans)
+        self.enc = ReveEnc(last=last) if enc == "reve" else Encoder(n_chans)
         n_emb = 128 if "emb" in adapt else 64
         self.inp = nn.Sequential(nn.Dropout(dropout),
                                  nn.Linear(n_emb + n_extra, hidden), nn.GELU())
@@ -237,20 +290,33 @@ def run_split(raw, extra, y, rec, onset, post, tr, te, args, seed, device,
     model = CnnGru(extra.shape[1], args.hidden,
                    n_chans=raw.shape[1], dist=args.tgt == "dist",
                    adapt=getattr(args, "adapt", ""),
-                   bnmask=getattr(args, "bnmask", False)).to(device)
+                   bnmask=getattr(args, "bnmask", False),
+                   enc=getattr(args, "enc", "cnn"),
+                   last=getattr(args, "fm_last", 0)).to(device)
+    fm = getattr(args, "enc", "cnn") != "cnn"
+    accum = getattr(args, "accum", 1)
+    scaler = torch.amp.GradScaler(enabled=fm and device != "cpu")
     if args.init:
         model.enc.load_state_dict(torch.load(args.init, map_location=device,
                                              weights_only=True))
+    if getattr(args, "init_all", None):  # whole model, e.g. --pretrain-out
+        model.load_state_dict(torch.load(args.init_all, map_location=device,
+                                         weights_only=True))
     if args.freeze:
         for p in model.enc.parameters():
             p.requires_grad = False
-    enc_lr = args.lr * (args.enc_lr_scale if args.init else 1.0)
-    opt = torch.optim.AdamW([
-        {"params": [p for p in model.enc.parameters() if p.requires_grad],
+    enc_lr = args.lr * (args.enc_lr_scale if args.init
+                        or getattr(args, "init_all", None) else 1.0)
+    groups = [
+        {"params": [p for n, p in model.enc.named_parameters()
+                    if p.requires_grad and not (fm and n.startswith("fm."))],
          "lr": enc_lr},
         {"params": [p for n, p in model.named_parameters()
-                    if not n.startswith("enc.")], "lr": args.lr}],
-        weight_decay=1e-2)
+                    if not n.startswith("enc.")], "lr": args.lr}]
+    if fm:                               # the pretrained transformer
+        groups.append({"params": [p for p in model.enc.fm.parameters()
+                                  if p.requires_grad], "lr": args.fm_lr})
+    opt = torch.optim.AdamW(groups, weight_decay=1e-2)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=args.epochs)
     for ep in range(args.epochs):
         model.train()
@@ -278,12 +344,20 @@ def run_split(raw, extra, y, rec, onset, post, tr, te, args, seed, device,
                 bce = nn.functional.binary_cross_entropy_with_logits(
                     a, A, reduction="none")
                 loss = loss + args.aux * 100.0 * (M * bce).sum() / M.sum()
-            opt.zero_grad()
-            loss.backward()
-            nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-            opt.step()
+            step = b // args.batch
+            if step % accum == 0:
+                opt.zero_grad()
+            scaler.scale(loss / accum).backward()
+            if (step + 1) % accum == 0 or b + args.batch >= len(order):
+                scaler.unscale_(opt)
+                nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                scaler.step(opt)
+                scaler.update()
             tot += loss.item() * len(chunk)
         sched.step()
+        if fm:
+            print(f"      epoch {ep + 1} train loss {tot / len(tr_seqs):.1f}",
+                  flush=True)
     print(f"      seed {seed} final train loss {tot / len(tr_seqs):.1f}",
           flush=True)
     model.eval()
@@ -389,6 +463,25 @@ def main():
     ap.add_argument("--cols", default="",
                     help="--mode hybrid: extra column groups by name prefix, "
                          "as in sweep_gru.py (e.g. fm+post+sem+blink+psg_p)")
+    ap.add_argument("--enc", default="cnn", choices=["cnn", "reve"],
+                    help="reve: fine-tune the pretrained REVE transformer as "
+                         "the window encoder (4 raw channels, no --deriv; "
+                         "use --bnmask --batch 4 --accum 4)")
+    ap.add_argument("--fm-lr", type=float, default=3e-5)
+    ap.add_argument("--fm-last", type=int, default=0,
+                    help="train only the last N transformer blocks (0: all)")
+    ap.add_argument("--accum", type=int, default=1,
+                    help="optimizer step every N batches")
+    ap.add_argument("--pretrain-out", default=None,
+                    help="with --psg: train on the external streams only, "
+                         "save the whole model here and stop")
+    ap.add_argument("--init-all", default=None,
+                    help="start every split from this whole-model state "
+                         "(--pretrain-out); the encoder then uses "
+                         "--enc-lr-scale")
+    ap.add_argument("--folds", default="",
+                    help="run only these splits, e.g. 0 or 0,5 (5 = seen); "
+                         "the others stay at zero")
     ap.add_argument("--tag", default=None)
     ap.add_argument("--out", default="tracks/sleep_onset/outputs/sweeps")
     args = ap.parse_args()
@@ -443,6 +536,17 @@ def main():
         std = Standardizer().fit(X[tr, 2:])
         return np.concatenate([std.transform(X[:, 2:]), tfeat], 1)
 
+    if args.pretrain_out:
+        assert args.psg and len(extra_tr)
+        keep = []
+        run_split(raw, extra_for(extra_tr), y, rec, onset, post, extra_tr,
+                  np.zeros(0, int), args, args.seed_start, args.device, keep)
+        torch.save(keep[0], args.pretrain_out)
+        print("wrote", args.pretrain_out)
+        return
+    if args.init_all and args.psg:       # external rows only pretrained
+        folds = [(a[~np.isin(a, extra_tr)], b) for a, b in folds]
+        seen_tr = seen_tr[~np.isin(seen_tr, extra_tr)]
     V = 4 if args.tta else 1             # views: plain, flip, phase, both
     assert not (args.tta and args.hev)
     if args.hev:
@@ -450,6 +554,8 @@ def main():
     un = np.zeros((V, args.seeds, len(y)), np.float32)
     sn = np.zeros((V, args.seeds, len(seen_te_pre)), np.float32)
     for k, (tr, te) in enumerate(folds + [(seen_tr, seen_te)]):
+        if args.folds and str(k) not in args.folds.split(","):
+            continue
         name = f"unseen fold {k + 1}/5" if k < 5 else "seen split"
         print(f"{name} ({time.time() - t0:.0f} s)", flush=True)
         extra = extra_for(tr)

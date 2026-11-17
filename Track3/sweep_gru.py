@@ -226,15 +226,23 @@ class Net(nn.Module):
                 lab = torch.where(y < 0, self.nm + since, lab)
             if g is None and self.sm > 0 and self.training:
                 # soft labels: a Gaussian of sd `sm` classes (5 s each)
-                # around the label, renormalised on the grid; the last
-                # class (">= 600") and post-onset classes stay hard
-                k = torch.arange(self.nm, dtype=z.dtype)
-                g = torch.exp(-0.5 * ((k - lab.unsqueeze(-1)) / self.sm) ** 2)
-                g[..., -1] = 0.0
+                # around the label (the onset label itself is only good to
+                # about +/-30 s). The mass below 0 s goes to class 0 and the
+                # mass beyond the grid to the last class, as clipping the
+                # noisy remaining time would do (no renormalising, which
+                # would push the last 40 s late). The last class (">= 600")
+                # and post-onset classes stay hard
+                pad = int(np.ceil(4 * self.sm))
+                k = torch.arange(-pad, self.nm + pad, dtype=z.dtype)
+                ge = torch.exp(-0.5 * ((k - lab.unsqueeze(-1)) / self.sm) ** 2)
+                ge = ge / ge.sum(-1, keepdim=True)
+                g = ge[..., pad:pad + self.nm].clone()
+                g[..., 0] += ge[..., :pad].sum(-1)
+                g[..., -1] += ge[..., pad + self.nm:].sum(-1)
                 hard = (lab >= self.nm - 1).unsqueeze(-1)
                 g = torch.where(hard, nn.functional.one_hot(
                     lab.long().clamp(max=self.nm - 1), self.nm).to(z.dtype),
-                    g / g.sum(-1, keepdim=True).clamp(min=1e-8))
+                    g)
                 if z.shape[-1] > self.nm:
                     g = torch.cat([g, torch.zeros_like(z[..., self.nm:])], -1)
             if g is not None:
