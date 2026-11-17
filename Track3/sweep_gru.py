@@ -61,7 +61,8 @@ from physio_gbm import (BIN_EDGES, CAP_S, feature_names,  # noqa: E402
 DEFAULTS = dict(h=64, L=1, do=0.2, wd=1e-2, ep=20, lr=2e-3, inp="now",
                 tgt="lin", frac=1.0, cols="", aux=0.0, nz=0.0, nzm="drop",
                 gam=0.0, sp=0, tw=0.0, twm="far", wide=0, lam=1.0,
-                nsp=0.0, nk=6, sm=0.0, hc=0.0, hl=0.0, hev=0, noel=0)
+                nsp=0.0, nk=6, sm=0.0, hc=0.0, hl=0.0, hev=0, noel=0,
+                sid=0)
 ORD_STEP = 5.0
 ORD_THR = np.arange(ORD_STEP / 2, CAP_S, ORD_STEP, dtype=np.float32)  # 120
 LOG_CAP = float(np.log1p(CAP_S))
@@ -340,6 +341,32 @@ def warm_inputs(X, tr, cfg, names):
     return torch.from_numpy(np.stack(warm))
 
 
+def sleeper_prior(rec, sub, post, tr):
+    """sid=1, an ORACLE test (the sleeper's identity is given): for every
+    night, the mean log onset time of the same sleeper's OTHER TRAINING
+    nights, whether there is any, and how many (capped at 4). Three columns
+    per row. Sleepers without another training night get zeros, as every
+    test night of an unseen sleeper does."""
+    pre = np.ones(len(rec), bool) if post is None else ~post
+    nights, first = np.unique(rec, return_index=True)
+    T = np.array([5.0 * np.sum(pre & (rec == r)) for r in nights])
+    S = sub[first]
+    in_tr = np.isin(nights, np.unique(rec[tr]))
+    out = np.zeros((len(rec), 3), np.float32)
+    for i, r in enumerate(nights):
+        o = in_tr & (S == S[i])
+        o[i] = False
+        if o.any():
+            out[rec == r] = (np.log(T[o] / 690.0).mean(), 1.0,
+                             min(int(o.sum()), 4) / 4.0)
+    return out
+
+
+def add_cols(a, extra):
+    """Extra input columns, placed before the two elapsed-time columns."""
+    return np.concatenate([a[:, :-2], extra, a[:, -2:]], 1)
+
+
 def td_targets(pbar, lab, n_pre, lam):
     """lam < 1: lambda-return targets, built backwards over each night.
 
@@ -592,6 +619,12 @@ def job(args):
     cuts = EVAL_CUTS if cfg["hc"] > 0 or cfg["hev"] else None
     assert not (cfg["tw"] and cfg["hc"])
     warm = warm_inputs(X, tr, cfg, names) if cuts is not None else None
+    if cfg["sid"]:
+        extra = sleeper_prior(rec, sub, post, tr)
+        inp = add_cols(inp, extra)
+        if warm is not None:
+            warm = torch.from_numpy(np.stack(
+                [add_cols(wj, extra) for wj in warm.numpy()]))
     for s in range(n_seeds):
         q = (np.zeros((len(y), N_DIST), np.float16)
              if save_prob and cfg["tgt"] == "dist" and not cfg["wide"]
