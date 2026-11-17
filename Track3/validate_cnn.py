@@ -64,6 +64,39 @@ class Encoder(nn.Module):
         return self.proj(torch.cat([h.mean(-1), h.amax(-1)], 1))
 
 
+class SpecEnc(nn.Module):
+    """--enc spec: log-power spectrogram of each window -> 2-D CNN -> 64.
+    (N, 4, 640) raw microvolts [TP9, AF7, AF8, TP10]; the four channels plus
+    AF7 - AF8 and TP9 - TP10 give 6 images of 48 frequencies (1-48 Hz, 1-s
+    Hann windows) x 17 frames (0.25-s steps). Group norm, so zero-padded
+    windows do not disturb training."""
+
+    def __init__(self, width=32, out=64, dropout=0.1):
+        super().__init__()
+        self.register_buffer("win", torch.hann_window(128), persistent=False)
+
+        def block(i, o, stride):
+            return [nn.Conv2d(i, o, 3, stride=stride, padding=1, bias=False),
+                    nn.GroupNorm(8, o), nn.GELU()]
+        self.net = nn.Sequential(
+            *block(6, width, 1), *block(width, width, (2, 1)),
+            *block(width, 2 * width, 1), *block(2 * width, 2 * width, 2),
+            *block(2 * width, 4 * width, 1), *block(4 * width, 4 * width, 2),
+            nn.Dropout(dropout))
+        self.proj = nn.Sequential(nn.Linear(8 * width, out), nn.GELU())
+
+    def forward(self, x):
+        x = torch.nan_to_num(x, nan=0.0, posinf=0.0, neginf=0.0)
+        x = torch.cat([x, x[:, 1:2] - x[:, 2:3], x[:, 0:1] - x[:, 3:4]], 1)
+        x = x - x.mean(-1, keepdim=True)
+        n, c, t = x.shape
+        s = torch.stft(x.reshape(n * c, t), 128, hop_length=32,
+                       window=self.win, center=False, return_complex=True)
+        p = torch.log1p(s.abs()[:, 1:49] ** 2 / 128.0)       # 1-48 Hz
+        h = self.net(p.view(n, c, 48, -1) / 4.0 - 1.0)
+        return self.proj(torch.cat([h.mean((-1, -2)), h.amax((-1, -2))], 1))
+
+
 class ReveEnc(nn.Module):
     """--enc reve: the pretrained REVE transformer (braindecode,
     brain-bzh/reve-base, 69 M parameters) as the window encoder, fine-tuned.
@@ -124,7 +157,8 @@ class CnnGru(nn.Module):
         self.dist = dist
         self.bnmask = bnmask             # encode real windows only (no pad)
         self.adapt = adapt               # causal per-night adaptation (B.5)
-        self.enc = ReveEnc(last=last) if enc == "reve" else Encoder(n_chans)
+        self.enc = (ReveEnc(last=last) if enc == "reve" else
+                    SpecEnc() if enc == "spec" else Encoder(n_chans))
         n_emb = 128 if "emb" in adapt else 64
         self.inp = nn.Sequential(nn.Dropout(dropout),
                                  nn.Linear(n_emb + n_extra, hidden), nn.GELU())
@@ -293,7 +327,7 @@ def run_split(raw, extra, y, rec, onset, post, tr, te, args, seed, device,
                    bnmask=getattr(args, "bnmask", False),
                    enc=getattr(args, "enc", "cnn"),
                    last=getattr(args, "fm_last", 0)).to(device)
-    fm = getattr(args, "enc", "cnn") != "cnn"
+    fm = getattr(args, "enc", "cnn") == "reve"
     accum = getattr(args, "accum", 1)
     scaler = torch.amp.GradScaler(enabled=fm and device != "cpu")
     if args.init:
@@ -463,7 +497,7 @@ def main():
     ap.add_argument("--cols", default="",
                     help="--mode hybrid: extra column groups by name prefix, "
                          "as in sweep_gru.py (e.g. fm+post+sem+blink+psg_p)")
-    ap.add_argument("--enc", default="cnn", choices=["cnn", "reve"],
+    ap.add_argument("--enc", default="cnn", choices=["cnn", "reve", "spec"],
                     help="reve: fine-tune the pretrained REVE transformer as "
                          "the window encoder (4 raw channels, no --deriv; "
                          "use --bnmask --batch 4 --accum 4)")
