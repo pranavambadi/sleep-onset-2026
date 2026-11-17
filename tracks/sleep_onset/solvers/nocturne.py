@@ -189,6 +189,36 @@ EVENT_NAMES = ([f"fm_{n}" for n in FM_BAND_NAMES]
                   "sem_vert_logslow", "blink_count", "blink_logmax"])
 STAGE_NAMES = [f"psg_p{s}" for s in "W N1 N2 N3 R".split()]
 ALL_NAMES = BASE_NAMES + EVENT_NAMES + STAGE_NAMES
+# Riemannian tangent-space features of the 4-channel covariance in 7 bands
+# (Track3/build_cov_table.py, `cv` block); only computed when weights.pt
+# carries the fixed whitening matrices `cov_W`
+COV_BANDS = [(0.5, 2), (2, 4), (4, 8), (8, 12), (12, 16), (16, 30), (30, 45)]
+COV_NAMES = [f"cv{i:03d}" for i in range(10 * len(COV_BANDS))]
+_IU = np.triu_indices(4)
+_COEF = np.where(_IU[0] == _IU[1], 1.0, np.sqrt(2.0))
+
+
+def _spd(C, f):
+    w, V = np.linalg.eigh(C)
+    return (V * f(np.clip(w, 1e-12, None))[..., None, :]) @ np.swapaxes(V, -1, -2)
+
+
+def cov_features(x, W):
+    """x (4, 640) raw microvolts [TP9, AF7, AF8, TP10], W (7, 4, 4) -> (70,)."""
+    x = np.nan_to_num(np.asarray(x, np.float64))
+    x = x - x.mean(-1, keepdims=True)
+    n = x.shape[-1]
+    F = np.fft.rfft(x * np.hanning(n), axis=-1)
+    fr = np.fft.rfftfreq(n, 1 / FS)
+    out = []
+    for b, (lo, hi) in enumerate(COV_BANDS):
+        k = (fr >= lo) & (fr < hi)
+        Fb = F[:, k]
+        C = np.real(Fb @ np.conj(Fb).T) / k.sum()
+        C = 0.95 * C + 0.05 * np.trace(C) / 4 * np.eye(4) + 1e-6 * np.eye(4)
+        T = _spd(W[b] @ C @ W[b], np.log)
+        out.append(T[_IU] * _COEF)
+    return np.concatenate(out)
 
 
 def _band_feats(x):
@@ -335,9 +365,13 @@ def dist_decision(prob, elapsed):
 class FeatureGRU(nn.Module):
     """Scaled features + elapsed time -> distribution over remaining time."""
 
-    def __init__(self, n_in, hidden, layers, dropout):
+    def __init__(self, n_in, hidden, layers, dropout, cm=0):
         super().__init__()
-        self.inp = nn.Sequential(nn.Dropout(dropout), nn.Linear(n_in, hidden),
+        # cm: the scaled features are also given as contrasts with this
+        # stream so far (1: running mean, 2: EMA of 24 windows, 3: both),
+        # computed by SleepOnsetModel._contrast
+        n_net = n_in + (n_in - 2) * bin(int(cm)).count("1")
+        self.inp = nn.Sequential(nn.Dropout(dropout), nn.Linear(n_net, hidden),
                                  nn.GELU())
         self.gru = nn.GRU(hidden, hidden, num_layers=layers, batch_first=True,
                           dropout=dropout if layers > 1 else 0.0)
@@ -430,6 +464,23 @@ class SleepOnsetModel:
         new.h = {k: v.clone() for k, v in self.h.items()}
         return new
 
+    def _contrast(self, name, z, cm):
+        """Scaled features z (n,) -> z and its contrasts with the stream so
+        far, as in training (sweep_gru.Net.contrast); state per recording."""
+        z = torch.from_numpy(z).double()
+        st = self.h.get((name, "cm"))
+        if st is None:
+            st = torch.zeros(3, len(z), dtype=torch.float64)
+        a = float(np.exp(-1.0 / 24.0))
+        st = torch.stack([st[0] + z, a * st[1] + z, a * st[2] + 1.0])
+        self.h[name, "cm"] = st
+        parts = [z]
+        if cm & 1:
+            parts.append(z - st[0] / self.n)
+        if cm & 2:
+            parts.append(z - st[1] / st[2])
+        return torch.cat(parts).float().numpy()
+
     def _one(self, x):
         """x (4, 640) float32, TP9 AF7 AF8 TP10 -> seconds."""
         p = self.parts
@@ -445,7 +496,9 @@ class SleepOnsetModel:
         stage = torch.log_softmax(p["stage_head"](emb), 1)[0].numpy()
         F = np.concatenate([window_features(x[None])[0],
                             event_features(np.concatenate(self.buf, -1)),
-                            stage.astype(np.float64)])
+                            stage.astype(np.float64)]
+                           + ([cov_features(x, p["cov_W"])]
+                              if p.get("cov_W") is not None else []))
         tf = np.array([[np.log1p(elapsed / 60.0) / 3.0, elapsed / 1500.0]]
                       ).astype(np.float32)
         tft = torch.from_numpy(tf)
@@ -456,6 +509,8 @@ class SleepOnsetModel:
                 Z = np.clip((F[m["use"]] - m["med"]) / m["scale"],
                             -Z_CLIP, Z_CLIP)
                 Z = np.nan_to_num(Z, nan=0.0).astype(np.float32)
+                if m["cm"]:
+                    Z = self._contrast(name, Z, m["cm"])
                 inp = torch.from_numpy(np.concatenate([Z, tf[0]])
                                        ).view(1, 1, -1)
                 for k, net in enumerate(m["nets"]):
@@ -492,10 +547,13 @@ def load_parts(path):
         d = ck["members"][name]
         if d["kind"] == "gru":
             cfg = d["cfg"]
+            cm = int(cfg.get("cm", 0))
             nets = [FeatureGRU(len(d["cols"]) + 2, int(cfg["h"]),
-                               int(cfg["L"]), float(cfg["do"]))
+                               int(cfg["L"]), float(cfg["do"]), cm)
                     for _ in d["seeds"]]
-            m = dict(kind="gru", use=[ALL_NAMES.index(c) for c in d["cols"]],
+            m = dict(kind="gru", cm=cm,
+                     use=[(ALL_NAMES + COV_NAMES).index(c)
+                          for c in d["cols"]],
                      med=d["med"].numpy(), scale=d["scale"].numpy())
         else:
             nets = [CnnGRU(int(d["hidden"]),
@@ -507,7 +565,9 @@ def load_parts(path):
             net.eval()
         m["nets"] = nets
         members[name] = m
-    return dict(stage_enc=enc.eval(), stage_head=head.eval(), members=members)
+    cov_W = ck.get("cov_W")
+    return dict(stage_enc=enc.eval(), stage_head=head.eval(), members=members,
+                cov_W=None if cov_W is None else cov_W.numpy())
 
 
 # ---------------------------------------------------------------------------
