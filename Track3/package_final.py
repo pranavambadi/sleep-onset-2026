@@ -42,6 +42,7 @@ from physio_gbm import CAP_S  # noqa: E402
 
 SOLVER = "tracks/sleep_onset/solvers/nocturne.py"
 FIVE = ["dist256", "dist256L2", "dist384", "cnn_hmc", "cnn_boas"]
+NSP = ["dist256n", "dist256L2n", "dist384n"]
 # Packages (--pack): label in weights.pt -> (train_final variant, member).
 # "": sealed-2 (Nocturne), full-night training. "hc": the five members
 # trained on head-cut nights. "hc7": those five plus the two full-night CNNs
@@ -51,6 +52,11 @@ PACKS = {
     "hc": {n: ("hc", n) for n in FIVE},
     "hc7": {**{n: ("hc", n) for n in FIVE},
             "cnn_hmc_full": ("", "cnn_hmc"), "cnn_boas_full": ("", "cnn_boas")},
+    # hc7 plus the three GRUs trained with the next-30-s prediction loss
+    # (Nov 17; cross-validation 36.60 / 34.02 / 33.80 at cuts of 120 / 300 /
+    # 600 s against 36.73 / 34.03 / 33.94 for hc7)
+    "hc10": {**{n: ("hc", n) for n in FIVE + NSP},
+             "cnn_hmc_full": ("", "cnn_hmc"), "cnn_boas_full": ("", "cnn_boas")},
 }
 ORDER, SRC = list(FIVE), {}
 
@@ -74,6 +80,12 @@ def build(src, dst):
     for n in ORDER:
         d = ck["members"][n]
         assert d["kind"] == SRC[n][1] and len(d["seeds"]) == 3, n
+    if any(str(c).startswith("cv") for n in ORDER
+           for c in ck["members"][n].get("cols", [])):
+        # covariance members: the fixed whitening matrices of
+        # build_cov_table.py, which the solver needs for the `cv` block
+        ck["cov_W"] = torch.from_numpy(
+            np.load("tracks/sleep_onset/data/cov_ref.npz")["W"])
     torch.save(ck, os.path.join(dst, "weights.pt"))
     shutil.copyfile(SOLVER, os.path.join(dst, "submission.py"))
     nights = sorted({ck["members"][n]["n_nights"] for n in ORDER})

@@ -59,6 +59,14 @@ MEMBERS = {
                       oof=["h=256,L=2,do=0.35,tgt=dist,cols=fm+post+sem+blink+psg_p,aux=1.0__full"]),
     "dist384": dict(kind="gru", cfg=f"h=384,do=0.4,{C}",
                     oof=["h=384,do=0.4,tgt=dist,cols=fm+post+sem+blink+psg_p,aux=1.0__full"]),
+    # the same three with the next-30-s feature-prediction loss (nsp=2,
+    # training only: its head is not saved); Nov 17, for the hc10 package
+    "dist256n": dict(kind="gru", cfg=f"h=256,do=0.35,{C},nsp=2.0",
+                     oof=["h=256,do=0.35,tgt=dist,cols=fm+post+sem+blink+psg_p,aux=1.0,nsp=2.0,hc=300.0__full"]),
+    "dist256L2n": dict(kind="gru", cfg=f"h=256,L=2,do=0.35,{C},nsp=2.0",
+                       oof=["h=256,L=2,do=0.35,tgt=dist,cols=fm+post+sem+blink+psg_p,aux=1.0,nsp=2.0,hc=300.0__full"]),
+    "dist384n": dict(kind="gru", cfg=f"h=384,do=0.4,{C},nsp=2.0",
+                     oof=["h=384,do=0.4,tgt=dist,cols=fm+post+sem+blink+psg_p,aux=1.0,nsp=2.0,hc=300.0__full"]),
     "cnn_hmc": dict(kind="cnn", ref="cross", init=OUT + "/psg_encoder.pt",
                     oof=["cnn_cnn_ep20_aux1_deriv_init",
                          "cnn_cnn_ep20_aux1_deriv_init_s1"]),
@@ -140,6 +148,8 @@ def fit_gru(job):
     std = Standardizer().fit(X[tr][:, use])
     assert np.array_equal(std.transform(X[:64][:, use]), inp[:64, :-2])
     path = os.path.join(out_dir, name + ".pt")
+    keep = [{k: v for k, v in sd.items() if not k.startswith("fut.")}
+            for sd in keep]              # nsp head: training only
     torch.save(dict(kind="gru", cfg={k: v for k, v in cfg.items()},
                     cols=[str(names[j]) for j in use],
                     med=torch.from_numpy(std.med.astype(np.float64)),
@@ -158,7 +168,7 @@ def predict_gru(path, X, names, seqs):
                           time_feats(X[:, 0])], 1)
     pred = np.zeros((len(d["seeds"]), len(X)), np.float32)
     for k, sd in enumerate(d["seeds"]):
-        model = Net(inp.shape[1], d["cfg"])
+        model = Net(inp.shape[1], dict(d["cfg"], nsp=0.0))
         model.load_state_dict(sd)
         model.eval()
         with torch.no_grad():

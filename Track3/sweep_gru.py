@@ -62,7 +62,7 @@ DEFAULTS = dict(h=64, L=1, do=0.2, wd=1e-2, ep=20, lr=2e-3, inp="now",
                 tgt="lin", frac=1.0, cols="", aux=0.0, nz=0.0, nzm="drop",
                 gam=0.0, sp=0, tw=0.0, twm="far", wide=0, lam=1.0,
                 nsp=0.0, nk=6, sm=0.0, hc=0.0, hl=0.0, hev=0, noel=0,
-                sid=0)
+                sid=0, cm=0)
 ORD_STEP = 5.0
 ORD_THR = np.arange(ORD_STEP / 2, CAP_S, ORD_STEP, dtype=np.float32)  # 120
 LOG_CAP = float(np.log1p(CAP_S))
@@ -155,9 +155,10 @@ def make_inputs(X, tr, kind, cols="", names=None, fit_X=None):
     if names is None:                    # feature_table.npz (GBM cache)
         use = np.arange(2, 2 + n_feat if kind == "now" else X.shape[1])
     else:                                # event table: now + chosen groups
-        pre = tuple(p for p in cols.split("+") if p)
-        use = [j for j in range(2, len(names))
-               if j < 2 + n_feat or cols == "all"
+        only = cols.startswith("!")      # "!a+b": these groups only, no
+        pre = tuple(p for p in cols.lstrip("!").split("+") if p)  # window
+        use = [j for j in range(2, len(names))  # features (power-free)
+               if (j < 2 + n_feat and not only) or cols == "all"
                or (pre and str(names[j]).startswith(pre))]
     F = X[:, use]
     std = Standardizer().fit(F[tr] if fit_X is None else fit_X[tr][:, use])
@@ -173,7 +174,12 @@ class Net(nn.Module):
         self.tgt = cfg["tgt"]
         self.gam, self.sp = cfg.get("gam", 0.0), cfg.get("sp", 0)
         self.nm = N_WIDE if cfg.get("wide", 0) else N_DIST   # classes r >= 0
-        self.inp = nn.Sequential(nn.Dropout(do), nn.Linear(n_in, h), nn.GELU())
+        # cm: contrast of every input feature with this stream so far
+        # (1: running mean since the first window, 2: 2-min EMA, 3: both),
+        # computed inside the network, so it restarts at a head cut
+        self.cm = cfg.get("cm", 0)
+        n_net = n_in + (n_in - 2) * (bin(self.cm).count("1"))
+        self.inp = nn.Sequential(nn.Dropout(do), nn.Linear(n_net, h), nn.GELU())
         self.gru = nn.GRU(h, h, num_layers=cfg["L"], batch_first=True,
                           dropout=do if cfg["L"] > 1 else 0.0)
         n_out = {"ord": len(ORD_THR),
@@ -203,9 +209,26 @@ class Net(nn.Module):
                                          reduction="none").mean(-1)
         return (ok * e).sum() / ok.sum().clamp(min=1.0)
 
+    def contrast(self, x):
+        f, t = x[..., :-2], x[..., -2:]
+        T = f.shape[1]
+        parts = [f]
+        if self.cm & 1:                  # f - mean of windows 1..t
+            n = torch.arange(1, T + 1, dtype=f.dtype).view(1, T, 1)
+            parts.append(f - f.cumsum(1) / n)
+        if self.cm & 2:                  # f - EMA (time constant 24 windows)
+            a = float(np.exp(-1.0 / 24.0))
+            k = torch.arange(T, dtype=torch.float64).view(1, T, 1)
+            num = (f.double() * a ** (-k)).cumsum(1) * a ** k
+            den = (a ** (-k)).cumsum(1) * a ** k
+            parts.append(f - (num / den).to(f.dtype))
+        return torch.cat(parts + [t], -1)
+
     def forward(self, x, with_aux=False):
         if self.noel:
             x = torch.cat([x[..., :-2], torch.zeros_like(x[..., -2:])], -1)
+        if self.cm:
+            x = self.contrast(x)
         out, _ = self.gru(self.inp(x))
         self.last = out
         z = self.head(out)                          # raw outputs (B, T, n_out)

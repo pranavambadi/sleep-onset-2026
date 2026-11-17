@@ -238,8 +238,25 @@ def cut_parts(s, raw, extra, y, w, post, hc):
     return raw[q], e, yy, ww, pp
 
 
+def augment(r):
+    """--aug (training only), one draw per night: gain x U(0.7, 1.4) per
+    channel; with p = 0.1 one channel flat for the whole night (lost
+    contact); with p = 0.3 a 50 or 60 Hz sinusoid of 2-20 uV added."""
+    r = r * np.random.uniform(0.7, 1.4, (1, r.shape[1], 1)).astype(np.float32)
+    if np.random.rand() < 0.1:
+        r = r.copy()
+        r[:, np.random.randint(r.shape[1])] = 0.0
+    if np.random.rand() < 0.3:
+        f = np.random.choice([50.0, 60.0])
+        t = np.arange(r.shape[0] * r.shape[2]) / 128.0
+        s = np.random.uniform(2, 20) * np.sin(2 * np.pi * f * t
+                                              + np.random.uniform(0, 6.3))
+        r = r + s.reshape(r.shape[0], 1, r.shape[2]).astype(np.float32)
+    return r
+
+
 def batch(seqs, raw, extra, y, w, device, flip=False, post=None, phase=False,
-          hc=0.0):
+          hc=0.0, aug=False):
     """Padded tensors: raw, extra, target, weight, asleep label, real mask."""
     if phase or hc > 0:                  # training only
         parts = []
@@ -257,6 +274,8 @@ def batch(seqs, raw, extra, y, w, device, flip=False, post=None, phase=False,
         for i, (r, e, yy, ww, pp) in enumerate(parts):
             if flip and np.random.rand() < 0.5:
                 r = r[:, ::-1]
+            if aug:
+                r = augment(r)
             k = len(yy)
             R[i, :k], E[i, :k], Y[i, :k], W[i, :k] = r, e, yy, ww
             A[i, :k], M[i, :k] = pp, 1.0
@@ -363,7 +382,8 @@ def run_split(raw, extra, y, rec, onset, post, tr, te, args, seed, device,
             R, E, Y, W, A, M = batch(chunk, raw, extra, y, w, device,
                                      flip=not getattr(args, "noflip", False),
                                      post=post, phase=args.phase,
-                                     hc=getattr(args, "hc", 0.0))
+                                     hc=getattr(args, "hc", 0.0),
+                                     aug=getattr(args, "aug", False))
             p, a = model(R, E, with_aux=True)
             if args.tgt == "dist":       # unweighted likelihood, pre-onset
                 lab = torch.clamp(torch.round(Y / ORD_STEP), 0, N_DIST - 1)
@@ -501,6 +521,8 @@ def main():
                     help="reve: fine-tune the pretrained REVE transformer as "
                          "the window encoder (4 raw channels, no --deriv; "
                          "use --bnmask --batch 4 --accum 4)")
+    ap.add_argument("--aug", action="store_true",
+                    help="signal augmentation in training (needs --hc > 0)")
     ap.add_argument("--fm-lr", type=float, default=3e-5)
     ap.add_argument("--fm-last", type=int, default=0,
                     help="train only the last N transformer blocks (0: all)")
