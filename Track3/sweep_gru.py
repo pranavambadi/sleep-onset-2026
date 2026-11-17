@@ -62,7 +62,7 @@ DEFAULTS = dict(h=64, L=1, do=0.2, wd=1e-2, ep=20, lr=2e-3, inp="now",
                 tgt="lin", frac=1.0, cols="", aux=0.0, nz=0.0, nzm="drop",
                 gam=0.0, sp=0, tw=0.0, twm="far", wide=0, lam=1.0,
                 nsp=0.0, nk=6, sm=0.0, hc=0.0, hl=0.0, hev=0, noel=0,
-                sid=0, cm=0)
+                sid=0, cm=0, cmt=24.0)
 ORD_STEP = 5.0
 ORD_THR = np.arange(ORD_STEP / 2, CAP_S, ORD_STEP, dtype=np.float32)  # 120
 LOG_CAP = float(np.log1p(CAP_S))
@@ -178,6 +178,7 @@ class Net(nn.Module):
         # (1: running mean since the first window, 2: 2-min EMA, 3: both),
         # computed inside the network, so it restarts at a head cut
         self.cm = cfg.get("cm", 0)
+        self.cmt = cfg.get("cmt", 24.0)     # EMA time constant, windows
         n_net = n_in + (n_in - 2) * (bin(self.cm).count("1"))
         self.inp = nn.Sequential(nn.Dropout(do), nn.Linear(n_net, h), nn.GELU())
         self.gru = nn.GRU(h, h, num_layers=cfg["L"], batch_first=True,
@@ -217,7 +218,7 @@ class Net(nn.Module):
             n = torch.arange(1, T + 1, dtype=f.dtype).view(1, T, 1)
             parts.append(f - f.cumsum(1) / n)
         if self.cm & 2:                  # f - EMA (time constant 24 windows)
-            a = float(np.exp(-1.0 / 24.0))
+            a = float(np.exp(-1.0 / self.cmt))
             k = torch.arange(T, dtype=torch.float64).view(1, T, 1)
             num = (f.double() * a ** (-k)).cumsum(1) * a ** k
             den = (a ** (-k)).cumsum(1) * a ** k
