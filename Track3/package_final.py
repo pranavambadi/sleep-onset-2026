@@ -57,6 +57,20 @@ PACKS = {
     # 600 s against 36.73 / 34.03 / 33.94 for hc7)
     "hc10": {**{n: ("hc", n) for n in FIVE + NSP},
              "cnn_hmc_full": ("", "cnn_hmc"), "cnn_boas_full": ("", "cnn_boas")},
+    # hc10 with the six feature GRUs in their 2-min stream-contrast versions
+    # (cm=2; Nov 17)
+    "hc10c": {**{n + "c": ("hc", n + "c") for n in FIVE[:3] + NSP},
+              "cnn_hmc": ("hc", "cnn_hmc"), "cnn_boas": ("hc", "cnn_boas"),
+              "cnn_hmc_full": ("", "cnn_hmc"),
+              "cnn_boas_full": ("", "cnn_boas")},
+    # hc10c with the three plain GRUs also given the covariance block
+    # (Nov 17; cross-validation 36.27 / 33.52 / 33.29 at cuts of 120 / 300 /
+    # 600 s against 36.60 / 34.02 / 33.80 for hc10)
+    "hc10cv": {**{n + "v": ("hc", n + "v") for n in FIVE[:3]},
+               **{n + "c": ("hc", n + "c") for n in NSP},
+               "cnn_hmc": ("hc", "cnn_hmc"), "cnn_boas": ("hc", "cnn_boas"),
+               "cnn_hmc_full": ("", "cnn_hmc"),
+               "cnn_boas_full": ("", "cnn_boas")},
 }
 ORDER, SRC = list(FIVE), {}
 

@@ -43,7 +43,10 @@ from sweep_gru import (Net, _load, _splits, make_inputs,  # noqa: E402
                        parse_config, train_predict, warm_inputs)
 from physio_gbm import CAP_S, feature_names, metric_weights  # noqa: E402
 
-TABLE = "tracks/sleep_onset/data/full_table_psg.npz"
+# full_table_psg.npz plus the covariance blocks of build_cov_table.py
+# (same rows, same first columns; members select columns by name, so the
+# members without `cv` get exactly the inputs they had on full_table_psg)
+TABLE = "tracks/sleep_onset/data/full_table_psg_cov.npz"
 RAW = "tracks/sleep_onset/data/full_raw.npz"
 OUT = "tracks/sleep_onset/outputs"
 SWEEPS = OUT + "/sweeps"
@@ -67,13 +70,31 @@ MEMBERS = {
                        oof=["h=256,L=2,do=0.35,tgt=dist,cols=fm+post+sem+blink+psg_p,aux=1.0,nsp=2.0,hc=300.0__full"]),
     "dist384n": dict(kind="gru", cfg=f"h=384,do=0.4,{C},nsp=2.0",
                      oof=["h=384,do=0.4,tgt=dist,cols=fm+post+sem+blink+psg_p,aux=1.0,nsp=2.0,hc=300.0__full"]),
+}
+# the six feature GRUs with every scaled input also given as its contrast
+# with a 2-min EMA of the stream so far (cm=2, Nov 17); suffix "c"
+for _n in ["dist256", "dist256L2", "dist384", "dist256n", "dist256L2n",
+           "dist384n"]:
+    _m = MEMBERS[_n]
+    MEMBERS[_n + "c"] = dict(kind="gru", cfg=_m["cfg"] + ",cm=2",
+                             oof=[_m["oof"][0].replace("__full",
+                                                       ",cm=2__full")])
+# the three plain GRUs with the covariance tangent-space block added
+# (cols ...+cv) and cm=2; suffix "v" (Nov 17)
+for _n in ["dist256", "dist256L2", "dist384"]:
+    _m = MEMBERS[_n]
+    MEMBERS[_n + "v"] = dict(
+        kind="gru", cfg=_m["cfg"].replace("psg_p,", "psg_p+cv,") + ",cm=2",
+        oof=[_m["oof"][0].replace("psg_p,", "psg_p+cv,").replace(
+            "__full", ",hc=300.0,cm=2__full")])
+MEMBERS.update({
     "cnn_hmc": dict(kind="cnn", ref="cross", init=OUT + "/psg_encoder.pt",
                     oof=["cnn_cnn_ep20_aux1_deriv_init",
                          "cnn_cnn_ep20_aux1_deriv_init_s1"]),
     "cnn_boas": dict(kind="cnn", ref="left", init=OUT + "/boas_encoder.pt",
                      oof=["cnn_cnn_ep20_aux1_deriv_init_left",
                           "cnn_cnn_ep20_aux1_deriv_init_left_s1"]),
-}
+})
 CNN_ARGS = dict(aux=1.0, hidden=64, tgt="lin", freeze=False, lr=2e-3,
                 enc_lr_scale=0.3, epochs=20, batch=16, phase=False)
 
