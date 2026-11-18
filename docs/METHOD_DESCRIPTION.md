@@ -8,8 +8,8 @@ says how the earlier sealed submissions differ from it.
 | sealed-2, Nocturne | `sealed-2` | 5, full-night training | 37.16 (41.0 after the Nov 16 change) |
 | sealed-3 | `sealed-3` | 7: 5 head-cut + 2 full-night CNNs | 34.75 |
 | sealed-4 | `sealed-4` | the 5 head-cut members | 34.82 |
-| sealed-5 | `sealed-5` | 10: sealed-3 + 3 GRUs trained with a feature-prediction loss | pending |
-| hc10cv | to be tagged at upload | 10: as sealed-5, the feature GRUs with stream contrast, three with covariance inputs | - |
+| sealed-5 | `sealed-5` | 10: sealed-3 + 3 GRUs trained with a feature-prediction loss | 34.46 |
+| sealed-6, hc10cv | `sealed-6` | 10: as sealed-5, the feature GRUs with stream contrast, three with covariance inputs | 34.40 |
 
 Each tag holds the exact code and configuration behind its weights.
 
