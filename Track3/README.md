@@ -154,3 +154,7 @@ packaging, for the streamed check on held-out nights. Cross-validation:
 `--table tracks/sleep_onset/data/full_table_psg_cov.npz`, then
 `score_cuts.py`. The ideas came from the Nov 17 reviews
 (`docs/research_review_nov17/VETTING.md`).
+
+Tested after hc10cv, no blend gain: `build_muse_stager.py` (window stagers
+fitted to the Muse onsets with set-valued labels, nested in the folds;
+`sweep_gru.py ext=mj+ms`).

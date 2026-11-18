@@ -62,7 +62,7 @@ DEFAULTS = dict(h=64, L=1, do=0.2, wd=1e-2, ep=20, lr=2e-3, inp="now",
                 tgt="lin", frac=1.0, cols="", aux=0.0, nz=0.0, nzm="drop",
                 gam=0.0, sp=0, tw=0.0, twm="far", wide=0, lam=1.0,
                 nsp=0.0, nk=6, sm=0.0, hc=0.0, hl=0.0, hev=0, noel=0,
-                sid=0, cm=0, cmt=24.0)
+                sid=0, cm=0, cmt=24.0, ext="")
 ORD_STEP = 5.0
 ORD_THR = np.arange(ORD_STEP / 2, CAP_S, ORD_STEP, dtype=np.float32)  # 120
 LOG_CAP = float(np.log1p(CAP_S))
@@ -611,6 +611,12 @@ def job(args):
     torch.set_num_threads(1)
     X, y, rec, sub, onset, names, post = _load(table, rows)
     tr, te = _splits(table, sub, rec, split)
+    for e in filter(None, cfg["ext"].split("+")):  # per-split columns of
+        z = np.load(os.path.join(os.path.dirname(table),  # stagers fitted
+                                 f"muse_stager_{e}.npz"))  # on this split's
+        X = np.concatenate([X, z["cols"][5 if split == "seen" else split]],
+                           1)                      # training nights only
+        names = np.concatenate([names, z["names"]])  # (build_muse_stager.py)
     if post is not None:                 # full table: never TEST on post rows
         te = te[~post[te]]
         if cfg["aux"] <= 0 and not cfg["sp"]:
