@@ -353,23 +353,40 @@ def set_warm(x, i, idx, warm):
     """Row i of a padded batch holds a night that starts late: its first
     windows get the short-buffer event features."""
     if warm is not None:
-        n = min(N_WARM, len(idx))
-        x[i, :n, :-2] = warm[torch.arange(n), torch.as_tensor(idx[:n]), :-2]
+        n = min(len(warm), len(idx))
+        x[i, :n, :-2] = warm[torch.arange(n), torch.as_tensor(idx[:n]),
+                             :-2].float()
 
 
-def warm_inputs(X, tr, cfg, names):
+def warm_inputs(X, tr, cfg, names, table=None):
     """(N_WARM, rows, n_in) network inputs with the late-start event
-    features (build_warm_table.py), scaled like the full-stream inputs."""
+    features (build_warm_table.py), scaled like the full-stream inputs.
+    Breathing groups (cols=...+br060, build_breath_table.py) bring their own
+    late-start values for their first L windows; the inputs then cover
+    max(N_WARM, L) positions and are stored as float16."""
     if names is None or not os.path.exists(WARM):
         return None
     wt = np.load(WARM)
-    ev = [[str(n) for n in names].index(str(n)) for n in wt["names"]]
+    sn = [str(n) for n in names]
+    ev = [sn.index(str(n)) for n in wt["names"]]
+    longw = []
+    for p in cfg["cols"].lstrip("!").split("+"):
+        if p.startswith("br") and table is not None:
+            a = np.load(table.replace(".npz", f"_{p}_warm.npy"), mmap_mode="r")
+            longw.append(([j for j, n in enumerate(sn)
+                           if n.startswith(p + "_")], a))
+    n_w = max([N_WARM] + [a.shape[0] for _, a in longw])
     warm = []
-    for j in range(N_WARM):
+    for j in range(n_w):
         Xw = X.copy()
-        Xw[:, ev] = wt["warm"][j]
+        if j < N_WARM:
+            Xw[:, ev] = wt["warm"][j]
+        for cols, a in longw:
+            if j < a.shape[0]:
+                Xw[:, cols] = a[j]
         warm.append(make_inputs(Xw, tr, cfg["inp"], cfg["cols"], names,
-                                fit_X=X))
+                                fit_X=X).astype(
+                                    np.float16 if longw else np.float32))
     return torch.from_numpy(np.stack(warm))
 
 
@@ -656,7 +673,8 @@ def job(args):
     preds, probs, cutp = [], [], []
     cuts = EVAL_CUTS if cfg["hc"] > 0 or cfg["hev"] else None
     assert not (cfg["tw"] and cfg["hc"])
-    warm = warm_inputs(X, tr, cfg, names) if cuts is not None else None
+    warm = (warm_inputs(X, tr, cfg, names, table) if cuts is not None
+            else None)
     if cfg["sid"]:
         extra = sleeper_prior(rec, sub, post, tr)
         inp = add_cols(inp, extra)
