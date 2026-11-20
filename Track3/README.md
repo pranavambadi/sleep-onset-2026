@@ -157,4 +157,6 @@ packaging, for the streamed check on held-out nights. Cross-validation:
 
 Tested after hc10cv, no blend gain: `build_muse_stager.py` (window stagers
 fitted to the Muse onsets with set-valued labels, nested in the folds;
-`sweep_gru.py ext=mj+ms`).
+`sweep_gru.py ext=mj+ms`); `prep_sleepedf.py` (Sleep-EDF cassette nights
+as a third pretraining corpus and as onset streams); `build_snr_table.py`
+(multitaper, median-Welch and noise-weighted window features).
