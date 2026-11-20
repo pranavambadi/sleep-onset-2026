@@ -1,8 +1,7 @@
 """RALF-style reliability-gated blend of hc10cv's members (PhysioWave-T,
+arXiv 2611.08969, Sec. 4.3), on saved out-of-fold cut-stream predictions.
 
     python Track3/gate_oof.py
-
-arXiv 2611.08969, Sec. 4.3), on saved out-of-fold cut-stream predictions.
 
 Gate inputs per window (causal, per-window only): signal-quality columns of
 the window, |GRU mean - CNN mean|, log elapsed time since the cut.
