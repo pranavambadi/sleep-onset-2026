@@ -5,14 +5,6 @@
 Scores the ten-member blend with every subset of 1, 2 or 3 of each member's
 seeds (the same subset for all members), at head cuts of 120 / 300 / 600 s.
 The seed-noise part of the score falls as 1/n, so FINAL(n) ~ a + b / n.
-
-Gate inputs per window (causal, per-window only): signal-quality columns of
-the window, |GRU mean - CNN mean|, log elapsed time since the cut.
-  two:  p = g * GRU-mean + (1 - g) * CNN-mean, g = sigmoid(q . a + b)
-  ten:  p = softmax(Q W + c) . members (per-window weights on all 10)
-Fitted with metric-weighted L1 on cut-300 predictions; scored at 120/300/600.
-Unseen: 5 sleeper-grouped folds. Seen: fitted on the unseen OOF rows of the
-nights that are not seen-test nights, applied to the seen predictions.
 """
 import os
 import sys
