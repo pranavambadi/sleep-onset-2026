@@ -150,14 +150,43 @@ class ReveEnc(nn.Module):
         return self.proj(torch.cat([f, amp], -1))
 
 
+class TokEnc(nn.Module):
+    """--enc tok: window encoder over cached frozen foundation-model tokens
+    (--raw tracks/sleep_onset/data/tok_pwt.npy, (N, 40, 513): the PhysioWave-T
+    tokens of 4 channels x 10 patches, last feature the channel's log
+    amplitude; Track3/pwt_encoder.py --tokens). LayerNorm + Linear to 128
+    with a learned token embedding, one transformer layer, attention pooling
+    with 4 queries, plus the token mean -> (N, 64). Needs --noflip (the
+    tokens carry channel identity)."""
+
+    def __init__(self, out=64, d=128, dropout=0.1, layers=1):
+        super().__init__()
+        self.inp = nn.Sequential(nn.LayerNorm(513), nn.Linear(513, d))
+        self.pos = nn.Parameter(torch.zeros(40, d))
+        self.layer = (nn.TransformerEncoderLayer(
+            d, 4, 2 * d, dropout, batch_first=True, norm_first=True)
+            if layers else nn.GELU())         # --tok-layers 0: token MLP only
+        self.q = nn.Parameter(torch.randn(4, d) * 0.02)
+        self.attn = nn.MultiheadAttention(d, 4, batch_first=True)
+        self.proj = nn.Sequential(nn.LayerNorm(5 * d), nn.Dropout(dropout),
+                                  nn.Linear(5 * d, out), nn.GELU())
+
+    def forward(self, x):
+        h = self.layer(self.inp(x.float()) + self.pos)
+        p, _ = self.attn(self.q.expand(len(h), -1, -1), h, h)
+        return self.proj(torch.cat([p.flatten(1), h.mean(1)], 1))
+
+
 class CnnGru(nn.Module):
     def __init__(self, n_extra, hidden=64, dropout=0.2, n_chans=4,
-                 dist=False, adapt="", bnmask=False, enc="cnn", last=0):
+                 dist=False, adapt="", bnmask=False, enc="cnn", last=0,
+                 tok_layers=1):
         super().__init__()
         self.dist = dist
         self.bnmask = bnmask             # encode real windows only (no pad)
         self.adapt = adapt               # causal per-night adaptation (B.5)
         self.enc = (ReveEnc(last=last) if enc == "reve" else
+                    TokEnc(layers=tok_layers) if enc == "tok" else
                     SpecEnc() if enc == "spec" else Encoder(n_chans))
         n_emb = 128 if "emb" in adapt else 64
         self.inp = nn.Sequential(nn.Dropout(dropout),
@@ -345,7 +374,8 @@ def run_split(raw, extra, y, rec, onset, post, tr, te, args, seed, device,
                    adapt=getattr(args, "adapt", ""),
                    bnmask=getattr(args, "bnmask", False),
                    enc=getattr(args, "enc", "cnn"),
-                   last=getattr(args, "fm_last", 0)).to(device)
+                   last=getattr(args, "fm_last", 0),
+                   tok_layers=getattr(args, "tok_layers", 1)).to(device)
     fm = getattr(args, "enc", "cnn") == "reve"
     accum = getattr(args, "accum", 1)
     scaler = torch.amp.GradScaler(enabled=fm and device != "cpu")
@@ -409,7 +439,7 @@ def run_split(raw, extra, y, rec, onset, post, tr, te, args, seed, device,
                 scaler.update()
             tot += loss.item() * len(chunk)
         sched.step()
-        if fm:
+        if fm or getattr(args, "enc", "cnn") == "tok":
             print(f"      epoch {ep + 1} train loss {tot / len(tr_seqs):.1f}",
                   flush=True)
     print(f"      seed {seed} final train loss {tot / len(tr_seqs):.1f}",
@@ -517,10 +547,17 @@ def main():
     ap.add_argument("--cols", default="",
                     help="--mode hybrid: extra column groups by name prefix, "
                          "as in sweep_gru.py (e.g. fm+post+sem+blink+psg_p)")
-    ap.add_argument("--enc", default="cnn", choices=["cnn", "reve", "spec"],
+    ap.add_argument("--raw", default=RAW,
+                    help="window array in place of full_raw.npz (a .npy is "
+                         "memory-mapped), e.g. tok_pwt.npy with --enc tok")
+    ap.add_argument("--enc", default="cnn",
+                    choices=["cnn", "reve", "spec", "tok"],
                     help="reve: fine-tune the pretrained REVE transformer as "
                          "the window encoder (4 raw channels, no --deriv; "
                          "use --bnmask --batch 4 --accum 4)")
+    ap.add_argument("--tok-layers", type=int, default=1,
+                    help="--enc tok: transformer layers over the tokens "
+                         "(0: per-token MLP and pooling only)")
     ap.add_argument("--aug", action="store_true",
                     help="signal augmentation in training (needs --hc > 0)")
     ap.add_argument("--fm-lr", type=float, default=3e-5)
@@ -544,7 +581,10 @@ def main():
 
     t = np.load(args.table)
     names = t["names"] if "names" in t.files else None
-    raw = np.load(RAW)["X"]
+    raw = (np.load(args.raw, mmap_mode="r") if args.raw.endswith(".npy")
+           else np.load(args.raw)["X"])
+    assert args.enc != "tok" or (args.noflip and not args.deriv
+                                 and raw.shape[1:] == (40, 513))
     y, rec, sub, onset, post = (t[k] for k in ("y", "recording", "subject",
                                                "onset", "post"))
     if args.deriv and args.ref == "left":    # [AF7-TP9, AF8-TP9], as BOAS
