@@ -199,7 +199,7 @@ Hardware: one desktop PC (Intel i9-14900KF, one NVIDIA RTX 3080 10 GB).
 | Full-night CNNs (from sealed-2), 2 x 3 seeds | about 2 min (GPU) |
 | Six feature GRUs, 3 seeds each | 695 s (measured, 6 CPU processes) |
 | Converting HMC and BOAS to 5-s windows | about 20 s and 50 s (measured on a MacBook, CPU) |
-| Inference on Codabench | sealed-3 took 1748 s for the sealed set; hc10cv runs at 20-24 ms per window locally on one CPU thread, about the same as sealed-3 |
+| Inference on Codabench | hc10cv (sealed-6) took 2210 s for the sealed set (sealed-3: 1748 s); 20-24 ms per window locally on one CPU thread |
 
 In total about one GPU-hour and a few CPU-hours, including all
 cross-validation.

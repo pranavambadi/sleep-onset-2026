@@ -380,8 +380,17 @@ def run_split(raw, extra, y, rec, onset, post, tr, te, args, seed, device,
     accum = getattr(args, "accum", 1)
     scaler = torch.amp.GradScaler(enabled=fm and device != "cpu")
     if args.init:
-        model.enc.load_state_dict(torch.load(args.init, map_location=device,
-                                             weights_only=True))
+        sd = torch.load(args.init, map_location=device, weights_only=True)
+        w0 = sd.get("net.0.weight")
+        if w0 is not None and w0.shape[1] != raw.shape[1]:
+            # --ref quad: the 2-derivation encoder [AF8-TP9, AF7-TP10] on
+            # [AF8-TP9, AF7-TP9, AF8-TP10, AF7-TP10]; the new inputs start
+            # at zero, so training starts from the pretrained model
+            assert w0.shape[1] == 2 and raw.shape[1] == 4
+            w4 = w0.new_zeros(w0.shape[0], 4, w0.shape[2])
+            w4[:, 0], w4[:, 3] = w0[:, 0], w0[:, 1]
+            sd["net.0.weight"] = w4
+        model.enc.load_state_dict(sd)
     if getattr(args, "init_all", None):  # whole model, e.g. --pretrain-out
         model.load_state_dict(torch.load(args.init_all, map_location=device,
                                          weights_only=True))
@@ -506,11 +515,14 @@ def main():
                          "for the PSG-pretrained encoder)")
     ap.add_argument("--device", default="mps" if torch.backends.mps.is_available()
                     else "cuda" if torch.cuda.is_available() else "cpu")
-    ap.add_argument("--ref", default="cross", choices=["cross", "left"],
+    ap.add_argument("--ref", default="cross", choices=["cross", "left", "quad"],
                     help="with --deriv: cross = [AF8-TP9, AF7-TP10] (matches "
                          "the HMC encoder); left = [AF7-TP9, AF8-TP9], both "
                          "frontal sites against the left mastoid (matches "
-                         "the BOAS headband encoder)")
+                         "the BOAS headband encoder); quad = all four "
+                         "fronto-mastoid derivations [AF8-TP9, AF7-TP9, "
+                         "AF8-TP10, AF7-TP10] (reversed order = left/right "
+                         "mirror; a 2-derivation --init is widened)")
     ap.add_argument("--tgt", default="lin", choices=["lin", "dist"],
                     help="dist: distribution over remaining time + "
                          "metric-optimal decision (see sweep_gru.py)")
@@ -587,7 +599,10 @@ def main():
                                  and raw.shape[1:] == (40, 513))
     y, rec, sub, onset, post = (t[k] for k in ("y", "recording", "subject",
                                                "onset", "post"))
-    if args.deriv and args.ref == "left":    # [AF7-TP9, AF8-TP9], as BOAS
+    if args.deriv and args.ref == "quad":
+        raw = np.stack([raw[:, 2] - raw[:, 0], raw[:, 1] - raw[:, 0],
+                        raw[:, 2] - raw[:, 3], raw[:, 1] - raw[:, 3]], 1)
+    elif args.deriv and args.ref == "left":  # [AF7-TP9, AF8-TP9], as BOAS
         raw = np.stack([raw[:, 1] - raw[:, 0], raw[:, 2] - raw[:, 0]], 1)
     elif args.deriv:                         # [AF8-TP9, AF7-TP10], as HMC
         raw = np.stack([raw[:, 2] - raw[:, 0], raw[:, 1] - raw[:, 3]], 1)

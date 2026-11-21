@@ -62,7 +62,7 @@ DEFAULTS = dict(h=64, L=1, do=0.2, wd=1e-2, ep=20, lr=2e-3, inp="now",
                 tgt="lin", frac=1.0, cols="", aux=0.0, nz=0.0, nzm="drop",
                 gam=0.0, sp=0, tw=0.0, twm="far", wide=0, lam=1.0,
                 nsp=0.0, nk=6, sm=0.0, hc=0.0, hl=0.0, hev=0, noel=0,
-                sid=0, cm=0, cmt=24.0, ext="")
+                sid=0, cm=0, cmt=24.0, ext="", arch="gru")
 ORD_STEP = 5.0
 ORD_THR = np.arange(ORD_STEP / 2, CAP_S, ORD_STEP, dtype=np.float32)  # 120
 LOG_CAP = float(np.log1p(CAP_S))
@@ -167,6 +167,52 @@ def make_inputs(X, tr, kind, cols="", names=None, fit_X=None):
     return np.concatenate([std.transform(F), t.astype(np.float32)], 1)
 
 
+class CausalTCN(nn.Module):
+    """arch=tcn: residual blocks of a causal dilated convolution (kernel 3,
+    dilations 1, 2, ..., 64: receptive field 255 windows = 21 min) and a
+    1x1 convolution, pre-LayerNorm. Left padding only, so the output at
+    window t depends on windows <= t; the right padding of a batch never
+    reaches earlier windows. Streaming needs a buffer of the last 254
+    windows' inputs."""
+
+    def __init__(self, h, do, dil=(1, 2, 4, 8, 16, 32, 64)):
+        super().__init__()
+        self.dil = dil
+        self.norm = nn.ModuleList(nn.LayerNorm(h) for _ in dil)
+        self.conv = nn.ModuleList(nn.Conv1d(h, h, 3, dilation=d) for d in dil)
+        self.mix = nn.ModuleList(nn.Conv1d(h, h, 1) for _ in dil)
+        self.drop = nn.Dropout(do)
+        self.out = nn.LayerNorm(h)
+
+    def forward(self, x):                            # (B, T, h)
+        for d, nm, cv, mx in zip(self.dil, self.norm, self.conv, self.mix):
+            z = nm(x).transpose(1, 2)
+            z = cv(nn.functional.pad(z, (2 * d, 0)))
+            z = mx(self.drop(nn.functional.gelu(z)))
+            x = x + self.drop(z.transpose(1, 2))
+        return self.out(x)
+
+
+class CausalTF(nn.Module):
+    """arch=tf: Transformer encoder with a causal mask over the windows of
+    the stream so far (no position encoding: order comes from the mask and
+    the elapsed-time inputs, so a head cut needs nothing special)."""
+
+    def __init__(self, h, do, layers):
+        super().__init__()
+        layer = nn.TransformerEncoderLayer(h, 4, 2 * h, do, batch_first=True,
+                                           norm_first=True,
+                                           activation="gelu")
+        self.enc = nn.TransformerEncoder(layer, layers,
+                                         enable_nested_tensor=False)
+        self.out = nn.LayerNorm(h)
+
+    def forward(self, x):
+        T = x.shape[1]
+        mask = torch.triu(torch.ones(T, T, dtype=torch.bool), 1)
+        return self.out(self.enc(x, mask=mask))
+
+
 class Net(nn.Module):
     def __init__(self, n_in, cfg):
         super().__init__()
@@ -181,8 +227,16 @@ class Net(nn.Module):
         self.cmt = cfg.get("cmt", 24.0)     # EMA time constant, windows
         n_net = n_in + (n_in - 2) * (bin(self.cm).count("1"))
         self.inp = nn.Sequential(nn.Dropout(do), nn.Linear(n_net, h), nn.GELU())
-        self.gru = nn.GRU(h, h, num_layers=cfg["L"], batch_first=True,
-                          dropout=do if cfg["L"] > 1 else 0.0)
+        self.arch = cfg.get("arch", "gru")
+        if self.arch == "gru":
+            self.gru = nn.GRU(h, h, num_layers=cfg["L"], batch_first=True,
+                              dropout=do if cfg["L"] > 1 else 0.0)
+        elif self.arch == "tcn":
+            self.seq = CausalTCN(h, do)
+        elif self.arch == "tf":
+            self.seq = CausalTF(h, do, cfg["L"])
+        else:
+            raise ValueError(self.arch)
         n_out = {"ord": len(ORD_THR),
                  "dist": self.nm + N_POST * self.sp}.get(self.tgt, 1)
         self.head = nn.Sequential(nn.Dropout(do), nn.Linear(h, n_out))
@@ -230,7 +284,10 @@ class Net(nn.Module):
             x = torch.cat([x[..., :-2], torch.zeros_like(x[..., -2:])], -1)
         if self.cm:
             x = self.contrast(x)
-        out, _ = self.gru(self.inp(x))
+        if self.arch == "gru":
+            out, _ = self.gru(self.inp(x))
+        else:
+            out = self.seq(self.inp(x))
         self.last = out
         z = self.head(out)                          # raw outputs (B, T, n_out)
         return (z, self.aux(out).squeeze(-1)) if with_aux else z
