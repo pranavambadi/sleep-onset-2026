@@ -1,6 +1,6 @@
 # Nocturne: method description (Track 03, Sleep Onset)
 
-Version of Nov 17, 2026. It describes the hc10cv submission (ten members) and
+Version of Nov 17, 2026 (compute section updated Nov 21). It describes the hc10cv submission (ten members) and
 says how the earlier sealed submissions differ from it.
 
 | Submission | Tag | Members | Sealed score |
@@ -201,8 +201,29 @@ Hardware: one desktop PC (Intel i9-14900KF, one NVIDIA RTX 3080 10 GB).
 | Converting HMC and BOAS to 5-s windows | about 20 s and 50 s (measured on a MacBook, CPU) |
 | Inference on Codabench | hc10cv (sealed-6) took 2210 s for the sealed set (sealed-3: 1748 s); 20-24 ms per window locally on one CPU thread |
 
-In total about one GPU-hour and a few CPU-hours, including all
-cross-validation.
+**Final fit per submission** (540 public nights, 3 seeds per member; wall
+time on the PC above, from the training logs; GRUs in parallel CPU processes,
+CNNs on the GPU). Each later submission reuses the steps before it, so the
+right-hand column is what that submission added.
+
+| Submission | Trained for it | Added wall time |
+| --- | --- | --- |
+| sealed-1, Physio-GBM | Feature table, one gradient-boosting fit | 1.7 min (84 s features + 18 s fit, re-timed Nov 21; the original fit on a MacBook was not timed) |
+| sealed-2, Nocturne | HMC and BOAS encoders; three full-night feature GRUs and two full-night CNNs | 12.9 min (139 s pretraining + 636 s fit) |
+| sealed-3, hc7 | Late-start event features; five members retrained on head-cut nights (the two full-night CNNs reused) | 17.2 min (415 s + 614 s) |
+| sealed-4, hc | Nothing new: the five head-cut members of sealed-3 | 0 |
+| sealed-5, hc10 | Three feature GRUs with the feature-prediction loss | 10.9 min (655 s) |
+| sealed-6, hc10cv | Covariance features; six feature GRUs with stream contrast (the four CNNs reused) | 14.6 min (about 180 s + 695 s) |
+
+Rebuilding hc10cv from the raw data, only the steps its members need, in
+sequence: about 29 min wall time, of which about 6 min on the GPU, and about
+3 CPU-hours summed over processes (late-start event features 1.6, the six
+GRUs 1.2).
+
+**Development** (all cross-validation, sweeps and rejected experiments,
+Nov 10-20, estimated from the logs, not metered): about 100-200 CPU-hours
+and 10-20 GPU-hours (RTX 3080), plus a few hours on a MacBook before
+Nov 13.
 
 Model size: 62.3 MB of weights.
 
