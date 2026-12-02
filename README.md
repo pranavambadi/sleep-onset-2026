@@ -41,3 +41,9 @@ Nothing in this repo contains data, features or trained weights.
 ## Notes
 
 Developed with Claude Code as a coding assistant (see the commit trailers).
+
+## Licence
+
+Code and documentation in this repo: MIT (see `LICENSE`). The licence does
+not cover the competition data or the external corpora, which keep their
+own licences.
