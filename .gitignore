@@ -1,0 +1,10 @@
+# data, caches and trained models are never committed
+data/
+outputs/
+__pycache__/
+__cache__/
+*.zip
+*.npz
+*.pt
+*.pth
+*.joblib

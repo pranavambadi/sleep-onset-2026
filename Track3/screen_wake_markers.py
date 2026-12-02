@@ -18,7 +18,7 @@ previous windows of the same recording):
 - alphacv: coefficient of variation of the 8-12 Hz envelope of the TP9/TP10
   mean inside the window (alpha waxing and waning)
 
-Test (as docs/research_review_nov16/C_scripts/c8_coherence.py): sleeper-
+Test: sleeper-
 grouped gradient-boosting classifiers on windows where hc10cv's out-of-fold
 full-stream prediction is low; base = prediction, elapsed time, member
 spread; each group adds its values and their 30-s and 2-min causal EMAs.

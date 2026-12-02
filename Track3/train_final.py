@@ -1,7 +1,7 @@
 """Workstream F: fit the blend members on ALL 540 public nights.
 
 Run from the repo root (needs full_table_psg.npz, full_raw.npz and the two
-pretrained encoders; see Track3/README.md and docs/RESEARCH_PLAN.md):
+pretrained encoders; see Track3/README.md):
 
     python Track3/train_final.py --rows fold0     # check, see below
     python Track3/train_final.py                  # the real fit, 540 nights

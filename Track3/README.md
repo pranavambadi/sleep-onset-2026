@@ -1,7 +1,7 @@
 # Track 3 (Sleep Onset): tools and how to rebuild the candidate
 
 Run everything from the repo root. Results and commands for every experiment
-are in `docs/CHANGELOG.md`; the current state is in `docs/RESEARCH_PLAN.md`.
+are in `docs/CHANGELOG.md`; the method is in `docs/METHOD_DESCRIPTION.md`.
 
 ## The candidate: Nocturne
 
@@ -152,8 +152,8 @@ Add `--rows fold0` to both, and `--check --heads 120,240,300,600` to the
 packaging, for the streamed check on held-out nights. Cross-validation:
 `sweep_gru.py` configs with `cm=2` and `cols=...+cv` on
 `--table tracks/sleep_onset/data/full_table_psg_cov.npz`, then
-`score_cuts.py`. The ideas came from the Nov 17 reviews
-(`docs/research_review_nov17/VETTING.md`).
+`score_cuts.py`. The ideas came from the Nov 17 reviews (see
+`docs/CHANGELOG.md`).
 
 Tested after hc10cv, no blend gain: `build_muse_stager.py` (window stagers
 fitted to the Muse onsets with set-valued labels, nested in the folds;
